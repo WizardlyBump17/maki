@@ -56,7 +56,7 @@ const ASSIGNED_TIER: &str = "weak";
 /// Mirrors the task plugin's `ASSIGNED_MODEL_CONTEXT` for the stub's model.
 const ASSIGNED_MODEL_CONTEXT: &str = "model `test/model`, assigned to the weak tier: ";
 /// Mirrors the task plugin's `max_concurrent` default.
-const TASK_DEFAULT_MAX_CONCURRENT: u64 = 8;
+const TASK_DEFAULT_MAX_CONCURRENT: u64 = 1;
 
 const FIRST_CALL_ID: &str = "toolu_first";
 const SECOND_CALL_ID: &str = "toolu_second";

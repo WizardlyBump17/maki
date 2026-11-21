@@ -40,7 +40,9 @@ const RESULT: &str = "background answer";
 const MOVED_RECEIPT: &str = "Subagent find the answer";
 const MOVER_RECEIPT: &str = "mover moved";
 const MOVER_FINAL: &str = "true: nil";
-const DEFAULT_SLOTS: u64 = 8;
+/// Room for tests that run two subagents at once. The plugin default of one
+/// would serialize them.
+const CONCURRENT_SLOTS: u64 = 8;
 const MESSAGE_TOOL: &str = "task_message";
 const STOP_TOOL: &str = "task_stop";
 const MESSAGE_CALL_ID: &str = "toolu_message";
@@ -127,9 +129,10 @@ impl Host {
         Self { reg, host, ui }
     }
 
-    /// The real task plugin with `background` exposed.
+    /// The real task plugin with `background` exposed and room for concurrent
+    /// subagents.
     fn task(reg: Arc<ToolRegistry>) -> Self {
-        Self::task_with_slots(reg, DEFAULT_SLOTS)
+        Self::task_with_slots(reg, CONCURRENT_SLOTS)
     }
 
     fn task_with_slots(reg: Arc<ToolRegistry>, slots: u64) -> Self {
@@ -601,7 +604,7 @@ fn a_message_is_refused_by_tasks_the_caller_cannot_reach() {
 /// `task_message` is not offered.
 #[test]
 fn a_task_moved_without_allow_background_has_no_message_tool_and_still_reports() {
-    let mut host = Host::task_with_opts(Arc::new(ToolRegistry::new()), false, DEFAULT_SLOTS);
+    let mut host = Host::task_with_opts(Arc::new(ToolRegistry::new()), false, CONCURRENT_SLOTS);
     assert!(host.reg.get(MESSAGE_TOOL).is_none());
     let chat = Chat::live();
     let parked = Parked::new(RESULT);

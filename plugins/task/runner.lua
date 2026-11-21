@@ -29,7 +29,11 @@ local INVALID_INPUT_PREFIX =
 local Runner = {}
 
 local opts = maki.api.register_options({
-  max_concurrent = { default = 8, min = 1, desc = "Max concurrently running subagents." },
+  max_concurrent = {
+    default = 1,
+    min = 1,
+    desc = "Max concurrently running subagents. Tasks queue for a free slot, so with the default a subagent's first request goes out only after the previous subagent ended.",
+  },
   allow_background = {
     default = true,
     desc = "Expose a `background` input that pushes subagent results to the chat when they finish.",
