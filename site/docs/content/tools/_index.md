@@ -40,14 +40,14 @@ List directory contents. Returns entry names sorted alphabetically, directories 
 
 ### `read` {#read}
 
-Read a file. Returns contents with line numbers (1-indexed).
+Read a file.
+- Supports absolute, relative, and ~/ paths.
+- Call in parallel when reading multiple files.
 
 **Permission:** `fs_read`
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `limit` | integer | yes | Max number of lines to read. Use 0 to read until end of file (capped at 2000 lines). |
-| `offset` | integer | yes | Line number to start from (1-indexed). Use 1 for the first line. |
 | `path` | string | yes | Absolute path to the file |
 
 ### `write` {#write}
