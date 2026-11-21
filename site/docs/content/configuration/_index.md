@@ -352,13 +352,6 @@ maki.setup({
 |-------|------|---------|-----|-------------|
 | `responses_api` | boolean | `false` | - | Use the Responses API (/v1/responses) instead of chat completions (/v1/chat/completions). Off by default while the path is still being tested. |
 
-### `plugins.read`
-
-| Field | Type | Default | Min | Description |
-|-------|------|---------|-----|-------------|
-| `max_line_bytes` | integer | `500` | 80 | Truncate lines the model sees at this many bytes. |
-| `max_output_lines` | integer | - | - | Override `agent.max_output_lines` for this tool. |
-
 ### `plugins.skill`
 
 | Field | Type | Default | Min | Description |
@@ -371,7 +364,7 @@ maki.setup({
 |-------|------|---------|-----|-------------|
 | `allow_background` | boolean | `true` | - | Expose a `background` input that pushes subagent results to the chat when they finish. |
 | `allow_model` | boolean | `false` | - | Expose a `model` input that overrides the subagent model. Only enable if you trust callers to pick an exact model themselves. |
-| `max_concurrent` | integer | `8` | 1 | Max concurrently running subagents. |
+| `max_concurrent` | integer | `1` | 1 | Max concurrently running subagents. Tasks queue for a free slot, so with the default a subagent's first request goes out only after the previous subagent ended. |
 
 ### `plugins.webfetch`
 
