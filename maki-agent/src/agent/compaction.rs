@@ -11,7 +11,7 @@ use maki_providers::{
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
-use super::frame::{RunContext, fit_frame};
+use super::frame::{RunContextBuilder, fit_frame};
 use super::history::{History, remove_orphaned_tool_results, stamp_new, strip_thinking};
 use super::hook::{AgentHooks, AgentSlot};
 use super::streaming::{StreamError, StreamRequest, min_output, stream_with_retry};
@@ -403,22 +403,29 @@ fn finish_compact(
     Ok((summary, history.len() - summary_len))
 }
 
-/// `next` is what the session would start with now. The summary goes out under
-/// a fresh frame built from it, for the session's own model in `hooks`, so the
+/// `context` builds what the session would start with now. The summary goes
+/// out under a fresh frame built from it, for the session's own model in `hooks`, so the
 /// gauge measures the prompt the next request really sends and the frame never
-/// goes missing between runs. `model` is the one writing the summary.
+/// goes missing between runs. `model` is the one writing the summary, billed to
+/// `ledger`, whose totals the `Done` reports.
 ///
-/// A retry in here can honour a server `Retry-After` that parks the request for
-/// an hour, so esc has to reach it. The cancel comes back as
-/// `Ok(DoneReason::Cancelled)`, like [`Agent::run`](super::Agent::run) does, to
-/// leave the error path for real failures.
+/// Every ending but an `Err` sends its `Done`, a cancel's too, like
+/// [`Agent::run`](super::Agent::run). A retry in here can honour a server
+/// `Retry-After` that parks the request for an hour, so esc has to reach it.
+/// The cancel comes back as `Ok(DoneReason::Cancelled)`, to leave the error
+/// path for real failures. One that fired before the call counts too, so a
+/// driver that waited on something under the same token need not check.
+///
+/// An empty history ends at once: summarizing nothing would pay for a summary
+/// the model made up.
 #[allow(clippy::too_many_arguments)]
 pub async fn compact(
     provider: &dyn maki_providers::provider::Provider,
     model: &Model,
     history: &mut History,
     gauge: &mut ContextGauge,
-    next: RunContext,
+    context: &RunContextBuilder,
+    workflow: bool,
     mcp: Option<&McpSession>,
     event_tx: &EventSender,
     hooks: &AgentHooks<'_>,
@@ -426,28 +433,45 @@ pub async fn compact(
     instructions: Option<&str>,
     retry: RetryPolicy,
     reason: CompactReason,
+    ledger: &RunLedger,
 ) -> Result<DoneReason, AgentError> {
     let size_before = gauge.size();
-    let ledger = RunLedger::default();
-    let finished = |context_size| {
+    let spent_before = ledger.totals();
+    // Only a summary that landed is a turn, so an ending that changed nothing
+    // reports none.
+    let end = |ending: DoneReason,
+               summarized: bool,
+               context_size: u32|
+     -> Result<DoneReason, AgentError> {
         let totals = ledger.totals();
-        AgentEvent::Done {
+        event_tx.send(AgentEvent::Done {
             usage: totals.usage,
             cost: totals.cost,
             list_cost: totals.list_cost,
             context_size,
             context_window: hooks.model.context_window,
-            num_turns: 1,
-            // `Compact` and not `EndTurn`, so a goal loop reading this sees
-            // housekeeping and does not treat it as a turn boundary.
-            reason: DoneReason::Compact,
-        }
+            num_turns: u32::from(summarized),
+            reason: ending,
+        })?;
+        Ok(ending)
     };
-    let CompactionPlan::Proceed(steer) =
+    let plan = if history.is_empty() {
+        CompactionPlan::Skipped
+    } else {
         steer_compaction(hooks, config, reason, instructions, false).await
-    else {
-        event_tx.send(finished(size_before))?;
-        return Ok(DoneReason::Compact);
+    };
+    if hooks.cancel.is_cancelled() {
+        return end(DoneReason::Cancelled, false, size_before);
+    }
+    // `Compact` and not `EndTurn`, so a goal loop reading this sees
+    // housekeeping and does not treat it as a turn boundary.
+    let CompactionPlan::Proceed(steer) = plan else {
+        return end(DoneReason::Compact, false, size_before);
+    };
+    // Asked for before the transcript goes, while a cancel can still end
+    // this with nothing changed.
+    let Ok(next) = hooks.cancel.race(context(hooks.model, workflow)).await else {
+        return end(DoneReason::Cancelled, false, size_before);
     };
     let Compacted {
         summary, duration, ..
@@ -461,14 +485,14 @@ pub async fn compact(
         steer.instructions.as_deref(),
         0,
         retry,
-        &ledger,
+        ledger,
     )
     .await
     {
-        Ok(done) => done,
+        Ok(compacted) => compacted,
         // `finish_compact` is the only writer in here, so a cancel leaves the
         // transcript and the gauge untouched and the session carries on.
-        Err(AgentError::Cancelled) => return Ok(DoneReason::Cancelled),
+        Err(AgentError::Cancelled) => return end(DoneReason::Cancelled, false, size_before),
         Err(e) => return Err(e),
     };
     if let Some(text) = steer.continue_text {
@@ -485,9 +509,10 @@ pub async fn compact(
 
     // The summariser read a subset of the session's prompt, so its own count is
     // a floor on the size before, and the only number a gauge that has not seen
-    // a turn yet can offer.
-    let context_size_before =
-        size_before.max(ledger.totals().usage.total_input().min(u32::MAX as u64) as u32);
+    // a turn yet can offer. The ledger can open with spend carried from moved
+    // work, which read none of it.
+    let summarized_input = ledger.totals().since(&spent_before).usage.total_input();
+    let context_size_before = size_before.max(summarized_input.min(u32::MAX as u64) as u32);
     let context_size_after = gauge.size();
     event_tx.send(AgentEvent::CompactionDone {
         context_size_before,
@@ -496,9 +521,7 @@ pub async fn compact(
         summary,
         duration_ms: duration.as_millis() as u64,
     })?;
-    event_tx.send(finished(context_size_after))?;
-
-    Ok(DoneReason::Compact)
+    end(DoneReason::Compact, true, context_size_after)
 }
 
 /// Context held back from the transcript.
@@ -561,14 +584,15 @@ fn tool_result_positions(messages: &[Message]) -> Vec<(usize, usize)> {
         .collect()
 }
 
-fn tool_result(messages: &[Message], (m, b): (usize, usize)) -> (&str, &str) {
+fn tool_result(messages: &[Message], (m, b): (usize, usize)) -> (&str, &str, bool) {
     match &messages[m].content[b] {
         ContentBlock::ToolResult {
             tool_use_id,
             content,
+            is_error,
             ..
-        } => (tool_use_id, content),
-        _ => ("", ""),
+        } => (tool_use_id, content, *is_error),
+        _ => ("", "", false),
     }
 }
 
@@ -632,7 +656,7 @@ fn prepare_value(
         .iter()
         .enumerate()
         .map(|(i, &pos)| {
-            let (tool_use_id, text) = tool_result(messages, pos);
+            let (tool_use_id, text, is_error) = tool_result(messages, pos);
             let (tool, input) = calls
                 .get(tool_use_id)
                 .map_or((None, None), |(name, input)| (Some(*name), Some(*input)));
@@ -642,6 +666,7 @@ fn prepare_value(
                 "input": input,
                 "bytes": text.len(),
                 "text": truncate_bytes(text, PREPARE_TEXT_MAX),
+                "is_error": is_error,
             })
         })
         .collect();
@@ -717,6 +742,7 @@ pub(super) fn auto_compact_enabled() -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::future::{pending, ready};
     use std::iter;
     use std::sync::{Arc, Mutex};
 
@@ -732,10 +758,11 @@ mod tests {
     use tokio::sync::mpsc::unbounded_channel;
 
     use super::*;
-    use crate::AgentConfig;
+    use crate::agent::frame::RunContext;
     use crate::agent::hook::testing::script;
     use crate::cancel::CancelToken;
     use crate::tools::{RequestTools, ToolRegistry};
+    use crate::{AgentConfig, RunTotals};
     use maki_config::CompactionBuffer;
 
     #[test]
@@ -809,11 +836,12 @@ mod tests {
     /// other, so the baseline would only add noise.
     const NO_SYSTEM: &str = "";
 
-    fn bare_context(model: &Model) -> RunContext {
-        RunContext::fixed(
-            NO_SYSTEM.into(),
-            RequestTools::assembled(Value::Array(Vec::new()), &AgentConfig::default(), model),
-        )
+    fn bare_context() -> RunContextBuilder {
+        Arc::new(|model, _| {
+            let tools =
+                RequestTools::assembled(Value::Array(Vec::new()), &AgentConfig::default(), model);
+            Box::pin(ready(RunContext::fixed(NO_SYSTEM.into(), tools)))
+        })
     }
 
     struct MockProvider {
@@ -921,7 +949,8 @@ mod tests {
             &model,
             history,
             gauge,
-            bare_context(&model),
+            &bare_context(),
+            false,
             None,
             &EventSender::new(raw_tx, 0),
             &test_hooks(&registry, None, &model, cancel),
@@ -929,6 +958,7 @@ mod tests {
             instructions,
             RetryPolicy::default(),
             CompactReason::Manual,
+            &RunLedger::default(),
         )
         .await
     }
@@ -1065,7 +1095,8 @@ mod tests {
             &small_context_model(SUMMARY_CONTEXT_WINDOW),
             &mut history,
             &mut gauge,
-            bare_context(&model),
+            &bare_context(),
+            false,
             None,
             &EventSender::new(raw_tx, 0),
             &hooks,
@@ -1073,6 +1104,7 @@ mod tests {
             None,
             RetryPolicy::default(),
             CompactReason::Manual,
+            &RunLedger::default(),
         )
         .await;
 
@@ -1150,7 +1182,8 @@ mod tests {
             &model,
             &mut history,
             &mut ContextGauge::default(),
-            bare_context(&model),
+            &bare_context(),
+            false,
             None,
             &EventSender::new(raw_tx, 0),
             &test_hooks(&registry, None, &model, &cancel),
@@ -1158,6 +1191,7 @@ mod tests {
             None,
             RetryPolicy::default(),
             CompactReason::Manual,
+            &RunLedger::default(),
         )
         .await;
 
@@ -1234,6 +1268,164 @@ mod tests {
         );
     }
 
+    const CARRIED_INPUT: u64 = 900_000;
+
+    /// Runs a manual compaction from an empty gauge and hands back every event
+    /// it sent.
+    async fn compact_events(
+        provider: &MockProvider,
+        history: &mut History,
+        ledger: &RunLedger,
+        cancel: &CancelToken,
+        context: &RunContextBuilder,
+    ) -> (Result<DoneReason, AgentError>, Vec<AgentEvent>) {
+        let (raw_tx, mut rx) = unbounded_channel();
+        let registry = ToolRegistry::new();
+        let model = default_model();
+        let result = compact(
+            provider,
+            &model,
+            history,
+            &mut ContextGauge::default(),
+            context,
+            false,
+            None,
+            &EventSender::new(raw_tx, 0),
+            &test_hooks(&registry, None, &model, cancel),
+            &AgentConfig::default(),
+            None,
+            RetryPolicy::default(),
+            CompactReason::Manual,
+            ledger,
+        )
+        .await;
+        (
+            result,
+            iter::from_fn(|| rx.try_recv().ok())
+                .map(|e| e.event)
+                .collect(),
+        )
+    }
+
+    /// The mock holds no responses, so any request would panic. A cancel wins
+    /// over an empty history: it is what the user asked for last.
+    #[test_case(Vec::new(), false, DoneReason::Compact ; "empty_history")]
+    #[test_case(Vec::new(), true, DoneReason::Cancelled ; "cancel_on_an_empty_history")]
+    #[test_case(vec![Message::user(KEPT_TEXT.into())], true, DoneReason::Cancelled ; "cancel_before_the_call")]
+    #[tokio::test]
+    async fn an_ending_without_a_request_sends_one_done_with_no_turn(
+        messages: Vec<Message>,
+        cancelled: bool,
+        expected: DoneReason,
+    ) {
+        let provider = MockProvider::new(Vec::new());
+        let mut history = History::new(messages);
+        let (trigger, cancel) = CancelToken::new();
+        if cancelled {
+            trigger.cancel();
+        }
+
+        let (result, events) = compact_events(
+            &provider,
+            &mut history,
+            &RunLedger::default(),
+            &cancel,
+            &bare_context(),
+        )
+        .await;
+
+        assert_eq!(result.unwrap(), expected);
+        let endings: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Done {
+                    num_turns, reason, ..
+                } => Some((*num_turns, *reason)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(endings, [(0, expected)]);
+    }
+
+    /// The mock holds no responses, so a summary request would panic.
+    #[tokio::test]
+    async fn a_cancel_during_the_context_build_ends_it_before_the_summary() {
+        let provider = MockProvider::new(Vec::new());
+        let mut history = History::new(vec![Message::user(KEPT_TEXT.into())]);
+        let (trigger, cancel) = CancelToken::new();
+        let fire = trigger.handle();
+        let stuck: RunContextBuilder = Arc::new(move |_, _| {
+            let fire = fire.clone();
+            Box::pin(async move {
+                fire.fire();
+                pending().await
+            })
+        });
+
+        let (result, events) = compact_events(
+            &provider,
+            &mut history,
+            &RunLedger::default(),
+            &cancel,
+            &stuck,
+        )
+        .await;
+
+        assert_eq!(result.unwrap(), DoneReason::Cancelled);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentEvent::Done {
+                reason: DoneReason::Cancelled,
+                ..
+            }
+        )));
+        assert_eq!(history.as_slice()[0].user_text(), Some(KEPT_TEXT));
+    }
+
+    /// A driver's ledger can open with what moved work spent, which read none
+    /// of the transcript.
+    #[tokio::test]
+    async fn the_size_before_ignores_spend_the_ledger_carried() {
+        let provider = MockProvider::new(vec![Ok(StreamResponse {
+            usage: TokenUsage {
+                input: SUMMARISED_INPUT,
+                ..Default::default()
+            },
+            ..text_response(StopReason::EndTurn)
+        })]);
+        let mut history = History::new(vec![Message::user(KEPT_TEXT.into())]);
+        let carried = RunTotals {
+            usage: TokenUsage {
+                input: CARRIED_INPUT,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ledger = RunLedger::carrying(&Arc::default(), carried);
+
+        let (result, events) = compact_events(
+            &provider,
+            &mut history,
+            &ledger,
+            &CancelToken::none(),
+            &bare_context(),
+        )
+        .await;
+
+        assert_eq!(result.unwrap(), DoneReason::Compact);
+        let sizes_before: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::CompactionDone {
+                    context_size_before,
+                    ..
+                } => Some(u64::from(*context_size_before)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sizes_before, [SUMMARISED_INPUT]);
+    }
+
     /// `summary_prompt_merges_instructions` covers the merge, this one the
     /// wiring around it.
     #[tokio::test]
@@ -1298,7 +1490,8 @@ mod tests {
             &small_context_model(SUMMARY_CONTEXT_WINDOW),
             history,
             &mut ContextGauge::restored(SUMMARISED_PROMPT),
-            bare_context(&model),
+            &bare_context(),
+            false,
             None,
             &EventSender::new(raw_tx, 0),
             &test_hooks(&registry, None, &model, &cancel),
@@ -1306,6 +1499,7 @@ mod tests {
             instructions,
             RetryPolicy::default(),
             reason,
+            &RunLedger::default(),
         )
         .await;
         (
@@ -1711,7 +1905,7 @@ mod tests {
                 role: Role::User,
                 content: vec![
                     ContentBlock::tool_result("t1", OLD_RESULT, false),
-                    ContentBlock::tool_result("t2", NEW_RESULT, false),
+                    ContentBlock::tool_result("t2", NEW_RESULT, true),
                 ],
                 ..Default::default()
             },
@@ -1734,6 +1928,8 @@ mod tests {
         assert_eq!(slot, AgentSlot::CompactPrepare);
         assert_eq!(value[FIELD_COLLAPSE], json!([1]));
         assert_eq!(value["results"][0]["tool"], TOOL);
+        assert_eq!(value["results"][0]["is_error"], false);
+        assert_eq!(value["results"][1]["is_error"], true);
         let contents: Vec<&str> = messages[1]
             .content
             .iter()

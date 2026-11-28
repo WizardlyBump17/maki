@@ -39,7 +39,7 @@ end
 -- `read_lines` call, so the window, its context and the total always agree.
 -- Lines arrive already cut to `max_line_bytes`, so even a huge file or line
 -- never fills the Lua heap that all plugins share.
-local function read_window(path, start, limit, count, ctx)
+local function read_window(path, start, limit, count, ctx, max_line_bytes)
   limit = 100000
   start = 1
   local first = math.max(start - HIGHLIGHT_CONTEXT_LINES, 1)
@@ -54,8 +54,15 @@ local function read_window(path, start, limit, count, ctx)
     return nil, err
   end
   local lines = page.lines
+  local cut = {}
+  for _, entry in ipairs(page.cut) do
+    if entry.line >= start then
+      cut[#cut + 1] = entry
+    end
+  end
   return {
     lines = table.move(lines, context_len + 1, #lines, 1, {}),
+    cut = cut,
     total = page.total,
     context = table.concat(lines, "\n", 1, math.min(context_len, #lines)),
   }
@@ -97,6 +104,44 @@ local function build_file_view(lines, start_line, total_lines, path, ctx, prefix
   return buf
 end
 
+-- A negative offset counts back from the last line, so the file is counted
+-- first. One past the start of the file still means line 1, like `tail`.
+local function first_line(path, offset, ctx)
+  offset = math.floor(offset)
+  if offset >= 0 then
+    return math.max(offset, 1)
+  end
+  local page, err = maki.fs.read_lines(path, {
+    limit = 1,
+    max_line_bytes = output_limits.line_bytes(opts, ctx),
+  })
+  if not page then
+    return nil, err
+  end
+  return math.max(page.total + offset + 1, 1)
+end
+
+-- The cut itself is only a `...` at the end of the line, which reads like
+-- the file's own text once it is copied somewhere else.
+local function cut_note(cut: { { line: number, bytes: number } }, max_line_bytes, whole_line_bytes)
+  if #cut == 0 then
+    return ""
+  end
+  local items = {}
+  for i = 1, math.min(#cut, CUT_NOTE_MAX_LINES) do
+    items[i] = CUT_NOTE_ITEM:format(cut[i].line, cut[i].bytes)
+  end
+  local note = CUT_NOTE:format(max_line_bytes, table.concat(items, ", "))
+  if #cut > CUT_NOTE_MAX_LINES then
+    note = note .. CUT_NOTE_MORE:format(#cut - CUT_NOTE_MAX_LINES)
+  end
+  note = note .. "."
+  if whole_line_bytes then
+    note = note .. CUT_NOTE_WHOLE_LINE:format(whole_line_bytes)
+  end
+  return note
+end
+
 local function read_file(path, offset, limit, ctx)
   local start = 1
   limit = 100000
@@ -105,8 +150,15 @@ local function read_file(path, offset, limit, ctx)
   if max_output_lines then
     max_lines = math.min(max_lines or max_output_lines, max_output_lines)
   end
+  -- A line read alone is the way to get one the page view cut.
+  local max_line_bytes = output_limits.line_bytes(opts, ctx)
+  local alone_gets_more = opts.max_single_line_bytes > max_line_bytes
+  if limit == 1 and max_line_bytes > 0 and alone_gets_more then
+    max_line_bytes = opts.max_single_line_bytes
+    alone_gets_more = false
+  end
 
-  local window, err = read_window(path, start, max_lines, true, ctx)
+  local window, err = read_window(path, start, max_lines, true, ctx, max_line_bytes)
   if not window then
     return { llm_output = "read error: " .. tostring(err), is_error = true }
   end
@@ -135,6 +187,8 @@ local function read_file(path, offset, limit, ctx)
         trunc_start
       )
   end
+
+  llm_output = llm_output .. cut_note(window.cut, max_line_bytes, alone_gets_more and opts.max_single_line_bytes)
 
   local shown = #lines
   local annotation = shown < total_lines and string.format("%d of %d lines", shown, total_lines)

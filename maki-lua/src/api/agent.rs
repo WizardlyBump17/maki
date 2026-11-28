@@ -2,6 +2,7 @@
 //! validation, concurrency) lives in the task plugin, not here.
 
 use std::collections::{HashMap, HashSet};
+use std::future::ready;
 use std::pin::pin;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -628,9 +629,6 @@ async fn system_prompt(
         },
         None => Arc::new(config_filter(ToolFilter::All, agent, &agent.model)),
     };
-    // Nothing may hold the ctx borrow across the wait: a cancel hook firing
-    // meanwhile needs `ctx:finish`, which takes it mutably.
-    drop(ctx);
     let prompt_id_str: String = opts.get("prompt_id")?;
     let prompt_id = match prompt_id_str.as_str() {
         "research" => maki_agent::prompt::PromptId::Research,
@@ -1050,8 +1048,6 @@ async fn session(
     ctx: LuaEither<UserDataRef<LuaCtx>, Table>,
     opts: Option<Table>,
 ) -> LuaResult<Pair<mlua::AnyUserData>> {
-    // The ctx borrow ends inside its arm, before any wait: a cancel hook
-    // firing meanwhile needs `ctx:finish`, which takes it mutably.
     let (agent_ctx, opts, owner) = match ctx {
         LuaEither::Left(ctx) => (
             try_pair!(dispatch_ctx(&ctx, "session")).clone(),
@@ -1321,7 +1317,7 @@ async fn session(
     let tools = RequestTools::assembled(JsonValue::Array(tools_json), &agent_ctx.config, &model);
     let system = system.unwrap_or_default();
     let context: RunContextBuilder =
-        Arc::new(move |_, _| RunContext::fixed(system.clone(), tools.clone()));
+        Arc::new(move |_, _| Box::pin(ready(RunContext::fixed(system.clone(), tools.clone()))));
 
     let state = SessionState {
         params: AgentParams {
@@ -3370,13 +3366,8 @@ mod tests {
         let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
         ctx.model = Arc::new(Model::from_spec(SESSION_SPEC).unwrap());
         let ctx = AgentContext::from(&ctx);
-        let dir = tempfile::TempDir::new().unwrap();
         if let Some(spec) = assigned {
-            model_registry::set_and_persist(
-                spec.into(),
-                ModelTier::Weak,
-                &maki_storage::StateDir::from_path(dir.path().to_path_buf()),
-            );
+            model_registry::set(spec.into(), ModelTier::Weak);
         }
 
         let resolved = resolve_model_from_ctx(&ctx, Some(ModelTier::Weak.to_string().as_str()))

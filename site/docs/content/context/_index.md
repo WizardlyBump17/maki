@@ -216,7 +216,7 @@ maki -r <session-id>
 
 `MAKI_DISABLE_AUTOCOMPACT=1` turns off the automatic compaction. A manual `/compact` still compacts.
 
-Plugins can also let the model trigger compaction itself: [`maki.session.request_compact`](/docs/lua-api/#maki-session-request_compact) queues the same work `/compact` does, with the same guidance input, and a plugin's `compact` tool typically wraps it. A model-triggered compaction that lands mid-run arrives right after the model's own tool call, and the turn continues on the summary.
+A plugin can let the model compact on its own. [`maki.session.request_compact`](/docs/lua-api/#maki-session-request_compact) queues the same compaction as `/compact`, with optional guidance text, so a plugin can wrap it in a `compact` tool. When the model calls that tool, Maki compacts before the next request and the run continues from the summary.
 
 ## Background tasks
 
@@ -237,6 +237,8 @@ The receipt names the task id. The parent can pass it to `task_message` to tell 
 Tasks started in one `batch` move together. The batch id reaches all of them at once, and each task also has an id of its own. See [Background Tasks](/docs/background-tasks/#let-the-model-start-tasks).
 
 To stop a task, open `/tasks`, select it, and press Ctrl+S. The parent still gets the result on its next turn, but the notice does not wake it.
+
+`/tasks` lists the session's jobs that a plugin started with `shared = true`, running ones first and exited ones after them. Ctrl+S kills a running one the same way; Ctrl+R filters the jobs down to the running ones.
 
 Background and blocking tasks share `plugins.task.max_concurrent`. Plan mode still blocks its file writes. [Background Tasks](/docs/background-tasks/) covers permission prompts, what stops a task, and headless runs.
 

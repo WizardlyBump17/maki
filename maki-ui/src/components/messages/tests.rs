@@ -838,11 +838,11 @@ fn user_message_shows_as_typed(text: &str) {
         .iter()
         .map(|row| row.to_string())
         .collect();
-    assert_eq!(rows.join("\n"), text);
+    assert_eq!(rows.join("\n"), format!("{}{text}", user_style().label));
 }
 
 #[test]
-fn search_text_includes_role_marker() {
+fn search_text_includes_role_label() {
     let md = "# Heading\n\nSome **bold** text";
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
     panel.push(DisplayMessage::new(DisplayRole::User, "hello".into()));
@@ -850,9 +850,9 @@ fn search_text_includes_role_marker() {
     panel.push(DisplayMessage::new(DisplayRole::Thinking, "hmm".into()));
     rebuild(&mut panel);
     let texts = panel.segment_search_texts();
-    assert_eq!(texts[0], "❯ hello");
-    assert_eq!(texts[2], format!("● {md}"));
-    assert_eq!(texts[4], "● thinking> hmm");
+    assert_eq!(texts[0], "you> hello");
+    assert_eq!(texts[2], format!("maki> {md}"));
+    assert_eq!(texts[4], "thinking> hmm");
 }
 
 #[test]
@@ -1048,6 +1048,70 @@ fn tool_start_upgrades_pending_in_place() {
     assert_eq!(panel.messages[0].annotation.as_deref(), Some("note"));
 }
 
+fn chat_item(
+    id: &str,
+    label: &str,
+    title: &str,
+    status: ChatItemStatus,
+    detail: Option<&str>,
+) -> ChatItem {
+    ChatItem {
+        id: id.into(),
+        label: label.into(),
+        title: title.into(),
+        status,
+        detail: detail.map(str::to_owned),
+    }
+}
+
+/// A closing call carries the label and, without a detail, the new title, so a
+/// finished row never keeps its stale progress text or its old label.
+#[test]
+fn a_closed_plugin_item_updates_label_and_text() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.plugin_item_start(&chat_item(
+        "job-1",
+        "monitor",
+        "cargo test",
+        ChatItemStatus::Running,
+        None,
+    ));
+    panel.plugin_item_finish(&chat_item(
+        "job-1",
+        "ci",
+        "cargo test done",
+        ChatItemStatus::Done,
+        None,
+    ));
+
+    assert_eq!(panel.messages.len(), 1);
+    let DisplayRole::PluginItem(role) = &panel.messages[0].role else {
+        panic!("expected a plugin item row");
+    };
+    assert_eq!(role.status, ChatItemStatus::Done);
+    assert_eq!(&*role.name, "ci", "the label follows the closing call");
+    assert_eq!(
+        panel.messages[0].text, "cargo test done",
+        "the title replaces the progress text without a detail"
+    );
+
+    panel.plugin_item_finish(&chat_item(
+        "job-1",
+        "ci",
+        "cargo test done",
+        ChatItemStatus::Failed,
+        Some("exit 1"),
+    ));
+    let DisplayRole::PluginItem(role) = &panel.messages[0].role else {
+        panic!("expected a plugin item row");
+    };
+    assert_eq!(role.status, ChatItemStatus::Failed);
+    assert_eq!(
+        panel.messages[0].text, "exit 1",
+        "a detail wins over the title"
+    );
+}
+
 #[test]
 fn stream_reset_clears_streaming_and_fails_tools() {
     let mut panel = panel_with_tools(&[("t1", "bash")]);
@@ -1106,7 +1170,7 @@ fn panel_with_msgs(texts: &[&str], width: u16, height: u16) -> MessagesPanel {
 fn extract_partial_column_selection() {
     let panel = panel_with_msgs(&["Hello world"], 80, 24);
     let area = Rect::new(0, 0, 80, 24);
-    let world_start = GUTTER_COLS + "Hello ".len() as u16;
+    let world_start = (assistant_style().label.len() + "Hello ".len()) as u16;
     let sel = make_sel(&panel, area, (0, world_start), (0, world_start + 4));
     let text = panel.extract_selection_text(&sel, area);
     assert_eq!(text, "world");
@@ -1149,7 +1213,8 @@ fn extract_mixed_fully_enclosed_and_partial() {
     let panel = panel_with_msgs(&["full segment", "partial here"], 80, 24);
     let area = Rect::new(0, 0, 80, 24);
     let seg1_start = seg_start_row(&panel, 2);
-    let sel = make_sel(&panel, area, (0, 0), (seg1_start, GUTTER_COLS + 6));
+    let partial_end = (assistant_style().label.len() + "partial".len() - 1) as u16;
+    let sel = make_sel(&panel, area, (0, 0), (seg1_start, partial_end));
     let text = panel.extract_selection_text(&sel, area);
     assert!(text.contains("full segment"));
     assert!(text.contains("partial"));
@@ -1165,8 +1230,8 @@ fn extract_partial_col_symmetric(msgs: &[&str], expect_start: &str, expect_end: 
     render(&mut panel, 80, 24);
     let total = panel.layout().total_rows();
     let area = Rect::new(0, 0, 80, 24);
-    let down = make_sel(&panel, area, (0, GUTTER_COLS), (total - 1, 79));
-    let up = make_sel(&panel, area, (total - 1, 79), (0, GUTTER_COLS));
+    let down = make_sel(&panel, area, (0, 0), (total - 1, 79));
+    let up = make_sel(&panel, area, (total - 1, 79), (0, 0));
     let text_down = panel.extract_selection_text(&down, area);
     let text_up = panel.extract_selection_text(&up, area);
     assert!(text_down.contains(expect_start));
@@ -1202,7 +1267,7 @@ fn extract_partial_last_line_truncated() {
     render(&mut panel, 80, 24);
     let total = panel.layout().total_rows();
     let area = Rect::new(0, 0, 80, 24);
-    let sel = make_sel(&panel, area, (0, 0), (total - 1, GUTTER_COLS + 3));
+    let sel = make_sel(&panel, area, (0, 0), (total - 1, 3));
     let text = panel.extract_selection_text(&sel, area);
     assert_eq!(text.lines().last().unwrap(), "ABCD");
 }
@@ -2094,6 +2159,57 @@ fn superseded_rebake_reply_is_dropped() {
 fn test_event_sender() -> maki_agent::EventSender {
     let (tx, _rx) = unbounded_channel();
     maki_agent::EventSender::new(tx, 0)
+}
+
+fn drain_restore_ids(probe: &maki_lua::test_support::RequestProbe) -> Vec<String> {
+    std::iter::from_fn(|| probe.try_recv_restore_item())
+        .map(|item| item.tool_use_id)
+        .collect()
+}
+
+/// A loaded transcript restores the screen it opens on, and every other call
+/// once it nears the viewport, so how long a load takes never depends on how
+/// many calls the session made.
+#[test]
+fn loaded_restores_wait_until_their_call_nears_the_viewport() {
+    const CALLS: usize = VIEW_HEIGHT as usize * 8;
+
+    let (eh, probe) = maki_lua::test_support::probed_event_handle();
+    let mut panel = MessagesPanel::new(UiConfig::default(), eh);
+    panel.set_restore_channel(Some(test_event_sender()));
+    let ids: Vec<String> = (0..CALLS).map(|i| format!("t{i}")).collect();
+    for id in &ids {
+        let mut ev = start(id, BASH_TOOL_NAME);
+        ev.raw_input = Some(serde_json::json!({ "command": "true" }));
+        panel.tool_start(ev);
+        panel.tool_done(done(id));
+    }
+    panel.load_messages(panel.messages.clone());
+    let (first, last) = (&ids[0], &ids[CALLS - 1]);
+
+    panel.request_restores();
+    let mut sent = drain_restore_ids(&probe);
+    assert!(
+        sent.contains(last),
+        "the screen a chat opens on goes at once"
+    );
+
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    sent.extend(drain_restore_ids(&probe));
+    assert!(!sent.contains(first), "the top is far off screen");
+
+    panel.scroll_to_top();
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    sent.extend(drain_restore_ids(&probe));
+    assert!(
+        sent.contains(first),
+        "scrolling up restores what comes into view"
+    );
+    assert_eq!(
+        sent.iter().collect::<HashSet<_>>().len(),
+        sent.len(),
+        "a call is restored once"
+    );
 }
 
 const RAW_INPUT_SET_MSG: &str = "tool_raw_input must be set from event payload";
@@ -3378,8 +3494,10 @@ fn a_task_notice_opens_with_its_ending_dot(
     panel.messages[0].task_end = task_end;
     render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
 
-    let gutter = panel.cache.get(0).unwrap().gutter.clone().unwrap();
-    let dot = (gutter.content == TOOL_INDICATOR).then_some(gutter.style);
+    let gutter = panel.cache.get(0).unwrap().gutter.clone();
+    let dot = gutter
+        .filter(|gutter| gutter.content == TOOL_INDICATOR)
+        .map(|gutter| gutter.style);
     assert_eq!(dot, style.map(|style| style(&theme::current())));
 }
 
@@ -3439,10 +3557,8 @@ fn scrollbar_sits_on_the_theme_window_background() {
         );
     }
 }
-
 const GUTTER_TEST_WIDTH: u16 = 40;
 const GUTTER_TEST_HEIGHT: u16 = 12;
-const USER_MARKER_TEXT: &str = "❯ ";
 const GUTTER_INDENT: &str = "  ";
 const LONG_PROSE: &str = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi";
 
@@ -3455,18 +3571,19 @@ fn screen_rows(panel: &mut MessagesPanel) -> Vec<String> {
         .collect()
 }
 
-#[test_case(DisplayRole::User, USER_MARKER_TEXT ; "user")]
-#[test_case(DisplayRole::Assistant, TOOL_INDICATOR ; "assistant")]
-#[test_case(DisplayRole::Error, GUTTER_INDENT ; "error")]
-fn wrapped_prose_hangs_behind_the_marker(role: DisplayRole, marker: &str) {
+#[test_case(DisplayRole::User ; "user")]
+#[test_case(DisplayRole::Assistant ; "assistant")]
+#[test_case(DisplayRole::Thinking ; "thinking")]
+#[test_case(DisplayRole::Error ; "error")]
+fn wrapped_prose_starts_flush_left(role: DisplayRole) {
+    let label = message_style(&role).label;
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
     panel.push(DisplayMessage::new(role, LONG_PROSE.into()));
     let rows = screen_rows(&mut panel);
     assert!(rows.len() > 1, "prose must wrap: {rows:?}");
-    assert!(rows[0].starts_with(&format!("{marker}alpha")), "{rows:?}");
+    assert!(rows[0].starts_with(&format!("{label}alpha")), "{rows:?}");
     for row in &rows[1..] {
-        let body = row.strip_prefix(GUTTER_INDENT).expect("blank gutter");
-        assert!(!body.starts_with(' '), "{rows:?}");
+        assert!(!row.starts_with(' '), "{rows:?}");
     }
 }
 
@@ -3489,14 +3606,8 @@ fn thinking_starting_with_heading_keeps_markdown() {
     let terminal = render(&mut panel, GUTTER_TEST_WIDTH, GUTTER_TEST_HEIGHT);
     let rows: Vec<String> = buffer_text(&terminal).lines().map(str::to_owned).collect();
     let label = thinking_style().label;
-    assert!(
-        rows[0].starts_with(&format!("{TOOL_INDICATOR}{label}Plan")),
-        "{rows:?}"
-    );
-    assert!(
-        rows[1].starts_with(&format!("{GUTTER_INDENT}• a")),
-        "{rows:?}"
-    );
+    assert!(rows[0].starts_with(&format!("{label}Plan")), "{rows:?}");
+    assert!(rows[1].starts_with("• a"), "{rows:?}");
     let x = rows[0].find("Plan").unwrap() as u16;
     let cell = terminal.backend().buffer().cell((x, 0)).unwrap();
     assert_eq!(cell.fg, theme::current().heading.fg.unwrap());

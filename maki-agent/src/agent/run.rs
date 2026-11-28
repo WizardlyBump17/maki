@@ -13,7 +13,8 @@ use tracing::{debug, error, info, warn};
 use maki_providers::provider::Provider;
 use maki_providers::{
     ContentBlock, ContextGauge, IMAGE_PLACEHOLDER, ImageSource, InputTransformation, Message,
-    Model, ModelTier, RequestOptions, Role, StopReason, StreamResponse, model_registry,
+    Model, ModelTier, RequestOptions, Role, StopReason, StreamResponse, accept_sent_images,
+    forgive_refused_images, model_registry, refuse_sent_images,
 };
 use maki_storage::frame::{LiveFacts, PromptFacts};
 
@@ -74,6 +75,7 @@ const MODEL_BINDING_MISMATCH: &str = "model_binding_mismatch";
 const MAX_LOGGED_PATHS: usize = 5;
 const THINKING_DROPPED: &str =
     "The prompt changed under earlier reasoning, so it was dropped to keep the session going.";
+const IMAGES_WITHHELD: &str = "The server refused the request, retrying without its images:";
 
 fn served_window_notice(model: &str, served: u32, planned: u32) -> String {
     format!(
@@ -342,11 +344,14 @@ impl<'h> Agent<'h> {
                 Err(AgentError::Cancelled) => return self.finish(Err(AgentError::Cancelled)),
                 kept => kept?,
             };
-            // A burst dropped whole or a run already cancelled sends nothing,
+            // A burst dropped whole or a run cancelled by now sends nothing,
             // so it must not rebuild the frame either. The next run sees the
-            // same change.
-            if kept.is_some() && prompt.is_none() && !self.cancel.is_cancelled() {
-                self.refresh_frame()?;
+            // same change. The input still lands.
+            if kept.is_some() && prompt.is_none() {
+                match self.refresh_frame().await {
+                    Err(AgentError::Cancelled) => {}
+                    refreshed => refreshed?,
+                }
             }
             let kept = kept.map(|text| {
                 self.history.offer_title_source(&message, &text);
@@ -538,9 +543,12 @@ impl<'h> Agent<'h> {
             // Ahead of `try_auto_compact`: a switch landing after the check
             // would compact against the old window and then overflow the new
             // one.
-            self.sync_model();
+            self.sync_model().await;
             if self.turns_exhausted() {
                 return Ok(DoneReason::MaxTurns);
+            }
+            if self.ledger.exhausted() {
+                return Ok(DoneReason::MaxBudget);
             }
             self.follow_served_window().await?;
             self.try_auto_compact().await?;
@@ -555,8 +563,13 @@ impl<'h> Agent<'h> {
     /// reload, a model with other capabilities, the workflow toggle) or new
     /// host prompt text can't be told in a message, so they start a new frame,
     /// and the user hears that the cache is gone.
-    fn refresh_frame(&mut self) -> Result<(), AgentError> {
-        let candidate = (self.context)(&self.model, self.workflow);
+    async fn refresh_frame(&mut self) -> Result<(), AgentError> {
+        let build = (self.context)(&self.model, self.workflow);
+        let candidate = self
+            .cancel
+            .race(build)
+            .await
+            .map_err(|_| AgentError::Cancelled)?;
         self.prompt_facts.clone_from(&candidate.facts);
         if fit_frame(self.history, candidate, self.mcp.as_ref(), &self.model) == FrameFit::Rebuilt {
             info!(session = ?self.session_id, model = %self.model.id, "frame fingerprint changed, rebuilt the frame");
@@ -595,7 +608,7 @@ impl<'h> Agent<'h> {
     /// thinking block Anthropic then demands. And a model with other tools
     /// (or without tool search) needs a new frame, which only a run start may
     /// build.
-    fn sync_model(&mut self) {
+    async fn sync_model(&mut self) {
         let Some(slot) = &self.model_sync else {
             return;
         };
@@ -606,7 +619,10 @@ impl<'h> Agent<'h> {
         {
             return;
         }
-        let candidate = (self.context)(&current.model, self.workflow);
+        let build = (self.context)(&current.model, self.workflow);
+        let Ok(candidate) = self.cancel.race(build).await else {
+            return;
+        };
         let fingerprint = fingerprint(&candidate, self.mcp.as_ref(), &current.model);
         if self
             .history
@@ -659,9 +675,9 @@ impl<'h> Agent<'h> {
     /// Right before every request. A compaction drops the frame, so it may
     /// have to be built again, and MCP servers that connected since the last
     /// request join here too.
-    fn prepare_request(&mut self) -> Result<(), AgentError> {
+    async fn prepare_request(&mut self) -> Result<(), AgentError> {
         if self.history.live_frame().is_none() {
-            self.refresh_frame()?;
+            self.refresh_frame().await?;
         }
         if let Some(mcp) = &self.mcp {
             self.history
@@ -684,7 +700,7 @@ impl<'h> Agent<'h> {
         if self.cancel.is_cancelled() {
             return Err(AgentError::Cancelled);
         }
-        self.prepare_request()?;
+        self.prepare_request().await?;
         let Some((system, tools)) = self.history.request_prefix() else {
             return Err(no_frame());
         };
@@ -709,6 +725,7 @@ impl<'h> Agent<'h> {
             Ok(r) => {
                 self.reauth_attempts = 0;
                 self.overflow_recoveries = 0;
+                accept_sent_images(&self.model, self.history.as_slice());
                 r
             }
             Err(StreamError::Cancelled { streamed }) => {
@@ -733,6 +750,9 @@ impl<'h> Agent<'h> {
             }
             Err(StreamError::Other(e)) if e.is_thinking_unbound() => {
                 return self.recover_unbound_thinking(e);
+            }
+            Err(StreamError::Refused(e)) => {
+                return self.recover_refused_body(e);
             }
             Err(StreamError::Other(e)) => {
                 error!(error = %e, model = %self.model.id, self.num_turns, "stream_message failed");
@@ -983,6 +1003,30 @@ impl<'h> Agent<'h> {
         Ok(TurnOutcome::Continue)
     }
 
+    /// A server that refuses a body refuses it again on every later turn, and
+    /// the session is stuck. Each server explains the cause in its own words,
+    /// but images are the usual reason (a model that claims vision it lacks,
+    /// a format it cannot read, a size limit), and they are the one part of a
+    /// request we can drop without breaking it. So we blame images this model
+    /// never took, newest first, and retry without them. Only the wire loses
+    /// them, history keeps the pixels. Each round blames at least one more
+    /// image, so this ends. Once a retry is refused with nothing left to
+    /// blame, our guess was wrong, so we take the blame back and show the
+    /// real error.
+    fn recover_refused_body(&mut self, err: AgentError) -> Result<TurnOutcome, AgentError> {
+        let withheld = refuse_sent_images(&self.model, self.history.as_slice());
+        if withheld == 0 {
+            let restored = forgive_refused_images(&self.model, self.history.as_slice());
+            error!(error = %err, model = %self.model.id, self.num_turns, restored, "stream_message failed");
+            return Err(err);
+        }
+        warn!(session = ?self.session_id, model = %self.model.id, withheld, error = %err, "server refused a request with images, retrying without them");
+        self.event_tx.send(AgentEvent::Notice {
+            text: format!("{IMAGES_WITHHELD} {}", err.user_message()),
+        })?;
+        Ok(TurnOutcome::Continue)
+    }
+
     async fn wait_for_reauth(&mut self, err: AgentError) -> Result<TurnOutcome, AgentError> {
         if self.reauth_attempts >= MAX_REAUTH_ATTEMPTS {
             error!(error = %err, attempts = self.reauth_attempts, "max re-auth attempts reached");
@@ -1100,6 +1144,7 @@ impl<'h> Agent<'h> {
             session_id: self.session_id.clone(),
             background_for: self.background_for.clone(),
             task_id: self.task_id.clone(),
+            context_size: self.gauge.size(),
             tool_use_id: None,
             user_response_rx: self.user_response_rx.clone(),
             reauth: self.reauth,
@@ -1212,6 +1257,15 @@ impl<'h> Agent<'h> {
         // own prompt, plus anything queued in since the last turn ended.
         let carry_len = self.history.len().saturating_sub(self.carry_from);
         let context_size_before = self.gauge.size();
+        // Asked for before the transcript goes, while a cancel can still end
+        // the run with nothing changed. Past the summary the frame is gone,
+        // and a run stopping there would leave the gauge at the old size.
+        let build = (self.context)(&self.model, self.workflow);
+        let next = self
+            .cancel
+            .race(build)
+            .await
+            .map_err(|_| AgentError::Cancelled)?;
         let (compact_provider, compact_model) = resolve_compaction_model(
             &self.provider,
             &self.model,
@@ -1252,7 +1306,8 @@ impl<'h> Agent<'h> {
         self.defer_pins = false;
         // The old prefix has nothing worth keeping now, so the new prompt picks
         // up every fact told since.
-        self.refresh_frame()?;
+        self.prompt_facts.clone_from(&next.facts);
+        fit_frame(self.history, next, self.mcp.as_ref(), &self.model);
         // An unanswered prompt says what to do next better than the generic
         // nudge, so it stands in for it. A layer's own words still go in.
         if let Some(text) = &steer.continue_text {
@@ -1353,6 +1408,7 @@ fn interrupt_message(message: String, images: Vec<ImageSource>, source: InputSou
 
 #[cfg(test)]
 pub(crate) mod testing {
+    use std::future::ready;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
@@ -1362,7 +1418,7 @@ pub(crate) mod testing {
     use maki_providers::provider::Provider;
 
     use super::AgentParams;
-    use crate::agent::frame::RunContext;
+    use crate::agent::frame::{RunContext, RunContextBuilder};
     use crate::cancel::CancelMap;
     use crate::permissions::PermissionManager;
     use crate::prompt::ResolvedPrompts;
@@ -1406,12 +1462,19 @@ pub(crate) mod testing {
     pub(crate) fn fixed_context() -> RunContext {
         RunContext::fixed(SYSTEM.into(), RequestTools::default())
     }
+
+    pub(crate) fn sync_builder(
+        build: impl Fn(&Model, bool) -> RunContext + Send + Sync + 'static,
+    ) -> RunContextBuilder {
+        Arc::new(move |model, workflow| Box::pin(ready(build(model, workflow))))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
     use std::collections::{BTreeMap, VecDeque};
+    use std::future::pending;
     use std::iter;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -1421,8 +1484,9 @@ mod tests {
     use maki_providers::provider::{BoxFuture, Provider};
     use maki_providers::test_support::isolated_home;
     use maki_providers::{
-        ContentBlock, FastPricing, Message, Model, ModelPricing, ProviderEvent, RequestOptions,
-        Role, StopReason, StreamResponse, ThinkingSupport, TokenUsage,
+        ContentBlock, FastPricing, ImageMediaType, Message, Model, ModelPricing, ProviderEvent,
+        RequestOptions, Role, StopReason, StreamResponse, ThinkingSupport, TokenUsage,
+        adapt_images_for_model,
     };
     use maki_storage::frame::{FactsUpdate, PlanChange};
     use maki_storage::id::MakiId;
@@ -1433,7 +1497,7 @@ mod tests {
     use tokio::sync::mpsc::unbounded_channel;
 
     use super::compaction::FIELD_CONTINUE;
-    use super::testing::{agent_params, fixed_context};
+    use super::testing::{agent_params, fixed_context, sync_builder};
     use super::*;
     use crate::agent::Transcript;
     use crate::agent::frame::RunContext;
@@ -1723,7 +1787,7 @@ mod tests {
                 history,
                 gauge,
                 event_tx: EventSender::new(raw_tx, 0),
-                context: Arc::new(|_, _| fixed_context()),
+                context: sync_builder(|_, _| fixed_context()),
             },
         );
         agent.registry = Arc::new(ToolRegistry::new());
@@ -1770,7 +1834,7 @@ mod tests {
             let (mut agent, mut events) =
                 make_agent_with(Arc::clone(&provider), default_model(), &mut history);
             agent.prompt_slots = Arc::clone(&prompts);
-            agent.context = Arc::new(move |model, _| {
+            agent.context = sync_builder(move |model, _| {
                 RunContext::render(&Vars::new(), "", &prompts, model, RequestTools::default())
             });
             agent.run(default_input()).await.unwrap();
@@ -1829,7 +1893,7 @@ mod tests {
             MockProvider::new(vec![text_response(StopReason::EndTurn)]),
             &mut history,
         );
-        agent.context = Arc::new(move |model, _| {
+        agent.context = sync_builder(move |model, _| {
             RunContext::render(&Vars::new(), "", &prompts, model, RequestTools::default())
         });
         agent.run(default_input()).await.unwrap();
@@ -1873,7 +1937,7 @@ mod tests {
             let (mut agent, mut events) =
                 make_agent_with(Arc::clone(&provider), default_model(), &mut history);
             agent.prompt_slots = Arc::clone(&prompts);
-            agent.context = Arc::new(move |model, _| {
+            agent.context = sync_builder(move |model, _| {
                 RunContext::render(&vars, instructions, &slots, model, RequestTools::default())
             });
             agent.run(default_input()).await.unwrap();
@@ -1917,7 +1981,7 @@ mod tests {
             let (mut agent, _events) =
                 make_agent_with(Arc::clone(&provider), default_model(), &mut history);
             agent.prompt_slots = Arc::clone(&prompts);
-            agent.context = Arc::new(move |model, _| {
+            agent.context = sync_builder(move |model, _| {
                 RunContext::render(&Vars::new(), "", &prompts, model, RequestTools::default())
             });
             agent.run(default_input()).await.unwrap();
@@ -1956,7 +2020,7 @@ mod tests {
             let (mut agent, _events) =
                 make_agent_with(Arc::clone(&provider), default_model(), &mut history);
             agent.prompt_slots = Arc::clone(&prompts);
-            agent.context = Arc::new(move |model, _| {
+            agent.context = sync_builder(move |model, _| {
                 RunContext::render(&Vars::new(), "", &prompts, model, RequestTools::default())
             });
             agent
@@ -2553,6 +2617,34 @@ mod tests {
         assert_eq!(reason, expected_reason);
     }
 
+    /// `--max-budget-usd`: the turn that crosses the cap finishes, and the
+    /// continuation it would have earned never reaches the provider.
+    #[tokio::test]
+    async fn spent_budget_stops_before_the_next_request() {
+        let mut first = text_response(StopReason::MaxTokens);
+        first.usage = TokenUsage {
+            input: 1_000,
+            output: 400,
+            ..Default::default()
+        };
+        let provider = MockProvider::new(vec![first, text_response(StopReason::EndTurn)]);
+        let mut history = History::new(Vec::new());
+        let (mut agent, mut event_rx) = make_agent(provider, &mut history);
+        agent.ledger = Arc::new(RunLedger::capped(0.000_001));
+        let _ = agent.run(default_input()).await;
+        drop(agent);
+
+        let done = drain_events(&mut event_rx)
+            .into_iter()
+            .find_map(|e| match e.event {
+                AgentEvent::Done {
+                    num_turns, reason, ..
+                } => Some((num_turns, reason)),
+                _ => None,
+            });
+        assert_eq!(done, Some((1, DoneReason::MaxBudget)));
+    }
+
     #[test_case(Some(true),  true,  true  ; "after_tool_use_turn")]
     #[test_case(Some(false), true,  true  ; "after_text_only_turn")]
     #[test_case(None,        false, false ; "channel_empty")]
@@ -2763,7 +2855,7 @@ mod tests {
         let (agent, _event_rx) =
             make_agent_with(Arc::clone(&provider), start.clone(), &mut history);
         let mut agent = agent.with_model_sync(slot).with_interrupt_source(picker);
-        agent.context = Arc::new(build);
+        agent.context = sync_builder(build);
         agent.run(default_input()).await.unwrap();
         drop(agent);
 
@@ -2804,7 +2896,7 @@ mod tests {
 
         fn builder(&self) -> RunContextBuilder {
             let world = self.clone();
-            Arc::new(move |model, _| {
+            sync_builder(move |model, _| {
                 let facts = PromptFacts {
                     model: model.spec(),
                     ..world.facts.lock().unwrap().clone()
@@ -2894,6 +2986,11 @@ mod tests {
             .collect()
     }
 
+    const RUN_START_BUILDS: u32 = 1;
+    const REQUESTS_BEFORE_THE_SUMMARY: usize = 2;
+    const UNPAID_SUMMARY_MSG: &str =
+        "a compaction cancelled before it starts must not send the summary request";
+
     fn with_compact(agent: &mut Agent<'_>) {
         let compact = vec![ExtractedCommand::Compact {
             instructions: None,
@@ -2960,8 +3057,10 @@ mod tests {
         assert!(!thinking.iter().any(is_signed), "{STALE_THINKING_MSG}");
     }
 
+    #[test_case(false ; "before_the_run")]
+    #[test_case(true ; "during_the_build")]
     #[tokio::test]
-    async fn a_cancelled_run_leaves_the_frame_to_the_next_one() {
+    async fn a_cancelled_run_leaves_the_frame_to_the_next_one(during_build: bool) {
         let rebuilt = |events: &[Envelope]| {
             events.iter().any(|e| {
                 matches!(
@@ -2976,9 +3075,22 @@ mod tests {
         *h.world.tool.lock().unwrap() = "reloaded";
 
         let (trigger, cancel) = CancelToken::new();
-        trigger.cancel();
+        let fire = trigger.handle();
         let (reason, events) = h
-            .run(default_input(), Vec::new(), |agent| agent.cancel = cancel)
+            .run(default_input(), Vec::new(), |agent| {
+                agent.cancel = cancel;
+                if during_build {
+                    agent.context = Arc::new(move |_, _| {
+                        let fire = fire.clone();
+                        Box::pin(async move {
+                            fire.fire();
+                            pending().await
+                        })
+                    });
+                } else {
+                    fire.fire();
+                }
+            })
             .await;
         assert_eq!(reason, DoneReason::Cancelled);
         assert!(!rebuilt(&events));
@@ -3314,6 +3426,48 @@ mod tests {
         assert!(updates(&h.history).is_empty());
     }
 
+    /// Once the transcript is summarized its frame is gone, and a run that
+    /// stopped there would keep the old size on the gauge, for the next run to
+    /// compact the summary again. So the cancel has to end it before that.
+    #[tokio::test]
+    async fn a_cancel_during_the_context_build_stops_the_compaction_before_it_starts() {
+        let mut h = Harness::new(Vec::new());
+        h.run_in(AgentMode::Build).await;
+        let frame = h.history.frame().cloned();
+
+        let (trigger, cancel) = CancelToken::new();
+        let fire = trigger.handle();
+        let world = h.world.builder();
+        let builds = AtomicU32::new(0);
+        let replies = vec![thought_response(), summary_response()];
+        let (reason, events) = h
+            .run(default_input(), replies, |agent| {
+                with_compact(agent);
+                agent.cancel = cancel;
+                agent.context = Arc::new(move |model, workflow| {
+                    let build = world(model, workflow);
+                    if builds.fetch_add(1, Ordering::Relaxed) < RUN_START_BUILDS {
+                        return build;
+                    }
+                    let fire = fire.clone();
+                    Box::pin(async move {
+                        fire.fire();
+                        pending().await
+                    })
+                });
+            })
+            .await;
+
+        assert_eq!(reason, DoneReason::Cancelled);
+        assert!(compaction_events(&events).is_empty());
+        assert_eq!(h.history.frame().cloned(), frame);
+        assert_eq!(
+            h.requests.lock().unwrap().len(),
+            REQUESTS_BEFORE_THE_SUMMARY,
+            "{UNPAID_SUMMARY_MSG}"
+        );
+    }
+
     /// The prompt a compaction builds can't say plan mode either. If the
     /// update was summarized away it has to be told again, and if it was
     /// carried over with the unanswered prompt it must not be told twice.
@@ -3510,15 +3664,15 @@ mod tests {
             &mut h.history,
         );
         agent.context = builder;
-        agent.refresh_frame().unwrap();
+        agent.refresh_frame().await.unwrap();
 
-        agent.prepare_request().unwrap();
+        agent.prepare_request().await.unwrap();
         assert!(matches!(
             agent.history.as_slice().last().unwrap().role,
             Role::Assistant
         ));
         agent.history.push(Message::user(PENDING_PROMPT.into()));
-        agent.prepare_request().unwrap();
+        agent.prepare_request().await.unwrap();
         assert!(agent.history.as_slice().last().unwrap().is_context_update());
     }
 
@@ -4060,6 +4214,157 @@ mod tests {
         );
     }
 
+    const IMAGE_REFUSED_MESSAGE: &str = "could not process image";
+    const PARTIAL_REPLY: &str = "Looking at the";
+    const GOOD_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+    const BAD_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+    /// Refuses with `status` every request that carries the `refused` image,
+    /// or every request at all when `always` is set. With `mid_stream` the
+    /// error comes after a bit of reply, like an error frame in the middle of
+    /// a stream.
+    struct ImageRefusingProvider {
+        status: u16,
+        refused: &'static str,
+        always: bool,
+        mid_stream: bool,
+    }
+
+    impl ImageRefusingProvider {
+        fn refusing(refused: &'static str) -> Self {
+            Self {
+                status: 400,
+                refused,
+                always: false,
+                mid_stream: false,
+            }
+        }
+    }
+
+    impl Provider for ImageRefusingProvider {
+        fn stream_message<'a>(
+            &'a self,
+            _: &'a Model,
+            messages: &'a [Message],
+            _: &'a str,
+            _: &'a Value,
+            events: &'a UnboundedSender<ProviderEvent>,
+            _: RequestOptions,
+            _: Option<&'a SessionRef>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            let refused = self.always || carries_image(messages, self.refused);
+            if refused && self.mid_stream {
+                let _ = events.send(ProviderEvent::TextDelta {
+                    text: PARTIAL_REPLY.into(),
+                });
+            }
+            Box::pin(async move {
+                if refused {
+                    Err(AgentError::api(self.status, IMAGE_REFUSED_MESSAGE))
+                } else {
+                    Ok(text_response(StopReason::EndTurn))
+                }
+            })
+        }
+
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<maki_providers::ModelInfo>, AgentError>> {
+            Box::pin(async { unimplemented!() })
+        }
+    }
+
+    fn carries_image(messages: &[Message], data: &str) -> bool {
+        messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .any(|b| matches!(b, ContentBlock::Image { source } if *source.data == *data))
+    }
+
+    fn image_input(data: &str) -> AgentInput {
+        AgentInput {
+            images: vec![ImageSource::new(ImageMediaType::Png, data.into())],
+            ..default_input()
+        }
+    }
+
+    #[test_case(400, false, false, true,  true  ; "retries_without_the_image")]
+    #[test_case(400, true,  false, false, true  ; "refused_without_it_gives_it_back")]
+    #[test_case(403, true,  false, false, false ; "forbidden_leaves_it_alone")]
+    #[test_case(400, false, true,  false, false ; "error_mid_reply_leaves_it_alone")]
+    #[tokio::test]
+    async fn refused_body_recovery(
+        status: u16,
+        always: bool,
+        mid_stream: bool,
+        recovers: bool,
+        notices: bool,
+    ) {
+        let mut history = History::new(Vec::new());
+        fit_frame(&mut history, fixed_context(), None, &default_model());
+        let provider = ImageRefusingProvider {
+            status,
+            always,
+            mid_stream,
+            ..ImageRefusingProvider::refusing(BAD_PNG)
+        };
+        let (mut agent, mut event_rx) = make_agent(provider, &mut history);
+
+        let recovered = agent.run(image_input(BAD_PNG)).await.is_ok();
+        drop(agent);
+
+        assert_eq!(recovered, recovers);
+        assert!(
+            carries_image(history.as_slice(), BAD_PNG),
+            "history keeps the pixels"
+        );
+        assert_eq!(
+            has_event(&drain_events(&mut event_rx), |e| matches!(
+                e,
+                AgentEvent::Notice { text } if text.starts_with(IMAGES_WITHHELD)
+            )),
+            notices
+        );
+        let next = adapt_images_for_model(&default_model(), history.as_slice()).await;
+        assert_eq!(
+            carries_image(&next, BAD_PNG),
+            !recovers,
+            "only a recovery keeps the image off the wire"
+        );
+    }
+
+    /// The user pastes a screenshot under a model without vision, then
+    /// switches to one that claims vision but cannot read it. Nothing new is
+    /// left to blame, so the older image takes the blame, but never the one
+    /// this model took before.
+    #[tokio::test]
+    async fn an_older_image_is_blamed_when_nothing_new_is_left() {
+        let text_only = Model {
+            supports_vision_override: Some(false),
+            ..default_model()
+        };
+        let switched = Model {
+            id: SWITCHED_MODEL.into(),
+            ..default_model()
+        };
+        let mut history = History::new(Vec::new());
+        fit_frame(&mut history, fixed_context(), None, &switched);
+        for (model, input) in [
+            (&switched, image_input(GOOD_PNG)),
+            (&text_only, image_input(BAD_PNG)),
+            (&switched, default_input()),
+        ] {
+            let (mut agent, _event_rx) = make_agent_with(
+                Arc::new(ImageRefusingProvider::refusing(BAD_PNG)),
+                model.clone(),
+                &mut history,
+            );
+            assert!(agent.run(input).await.is_ok());
+        }
+
+        let next = adapt_images_for_model(&switched, history.as_slice()).await;
+        assert!(carries_image(&next, GOOD_PNG));
+        assert!(!carries_image(&next, BAD_PNG));
+    }
+
     const QUEUED_INPUT: &str = "actually, check the other module first";
     const QUEUED_COMPACTED_MSG: &str = "the filled gauge must trigger a compaction";
     const QUEUED_KEPT_MSG: &str = "input queued mid-run must survive the compaction verbatim";
@@ -4431,6 +4736,17 @@ mod tests {
             .expect("valid session id");
         agent.session_id = Some(session.clone());
         assert_eq!(agent.tool_context(Arc::default()).session_id, Some(session));
+    }
+
+    /// The dispatch hands the run's own gauge to the tool ctx, so a tool
+    /// reports its agent's room: a subagent never reads the parent's.
+    #[test]
+    fn tool_context_carries_the_gauge() {
+        const USED: u32 = 12_345;
+        let mut history = History::new(Vec::new());
+        let (agent, _event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
+        agent.gauge.record(USED);
+        assert_eq!(agent.tool_context(Arc::default()).context_size, USED);
     }
 
     fn answer_only(
