@@ -151,12 +151,7 @@ local function read_file(path, offset, limit, ctx)
     max_lines = math.min(max_lines or max_output_lines, max_output_lines)
   end
   -- A line read alone is the way to get one the page view cut.
-  local max_line_bytes = output_limits.line_bytes(opts, ctx)
-  local alone_gets_more = opts.max_single_line_bytes > max_line_bytes
-  if limit == 1 and max_line_bytes > 0 and alone_gets_more then
-    max_line_bytes = opts.max_single_line_bytes
-    alone_gets_more = false
-  end
+  local max_line_bytes = 1000000
 
   local window, err = read_window(path, start, max_lines, true, ctx, max_line_bytes)
   if not window then
