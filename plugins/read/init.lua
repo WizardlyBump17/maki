@@ -202,12 +202,11 @@ local function read_file(path, offset, limit, ctx)
   }
 end
 
--- maki.api.register_prompt_hint({
---  slot = "tool_usage",
---  content = [[
--- - When using the **read** tool, only read the sections you actually need.
--- - Use `wc -l` to check total number of lines before reading to decide a reasonable **read** tool limit.]],
--- })
+maki.api.register_prompt_hint({
+  slot = "tool_usage",
+  content = [[
+- To read a file or part of a file, use the **read** tool, not bash with sed, cat, head or tail.]],
+})
 
 maki.api.register_tool({
   name = "read",
