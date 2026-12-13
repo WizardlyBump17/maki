@@ -530,7 +530,9 @@ end
 local description = [[Execute a bash command.
 Commands run in the session's working directory (see Environment) by default.
 
-- Read, list, search, and edit files with dedicated tools, not cat/ls/find/grep/sed. Bash is for git, builds, tests, and file management (mv, cp, rm, mkdir).
+- NEVER use tail, head, grep or anything similar used to limit the output.
+- grep to find strings without knowing where they are is fine, but should never be used to filter command results.
+- Read, list, search, and edit files with dedicated tools, NEVER use cat/ls/find/grep/sed. Bash is for git, builds, tests, and file management (mv, cp, rm, mkdir).
 - Use `workdir` param instead of `cd <dir> && <cmd>` patterns.
 - Do NOT use to communicate text to the user.
 - Chain dependent commands with `&&`. Use batch for independent ones.
