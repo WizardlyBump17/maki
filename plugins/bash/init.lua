@@ -530,7 +530,7 @@ end
 local description = [[Execute a bash command.
 Commands run in the session's working directory (see Environment) by default.
 
-- NEVER use tail, head, grep or anything similar used to limit the output.
+- NEVER use tail, head, grep or anything similar to limit the output.
 - grep to find strings without knowing where they are is fine, but should never be used to filter command results.
 - Read, list, search, and edit files with dedicated tools, NEVER use cat/ls/find/grep/sed. Bash is for git, builds, tests, and file management (mv, cp, rm, mkdir).
 - Use `workdir` param instead of `cd <dir> && <cmd>` patterns.
@@ -542,7 +542,7 @@ Commands run in the session's working directory (see Environment) by default.
 
 maki.api.register_prompt_hint({
   slot = "tool_usage",
-  content = "- Read, list, search, and edit files with dedicated tools, even outside cwd. Bash is for git, builds, tests, and file management (mv, cp, rm, mkdir).",
+  content = "- Read, list, search, and edit files with dedicated tools, even outside cwd. Bash is for git, builds, tests, and file management (mv, cp, rm, mkdir). NEVER use tail, head, grep or anything similar to limit the output.",
 })
 
 local opts = maki.api.register_options(output_limits.extend({
