@@ -25,6 +25,9 @@ local MIN_PLAIN_LINES = 1
 local ERROR_PREFIX = "[ERROR] "
 local EMPTY_ERROR = "provide at least one tool call"
 local NESTED_ERROR = "cannot nest batch inside batch"
+local DUPLICATE_HEAD = "duplicate tool call: "
+local DUPLICATE_ITEM_FMT = "%s (call %d repeats call %d)"
+local DUPLICATE_SEP = ", "
 local CANCELLED_ERROR = "cancelled"
 local DISCARDED_ERROR = string.format("maximum of %d tools per batch", MAX_BATCH_SIZE)
 local WAITING_FMT = "batch is waiting on %s"
@@ -77,6 +80,7 @@ Rules:
 - All calls run in parallel; order NOT guaranteed
 - Partial failures do not stop other calls
 - Do NOT nest batch inside batch
+- No two calls with the same tool and parameters
 - Do NOT use for dependent operations or when filtering results (use code_execution)]],
   MAX_BATCH_SIZE
 )
@@ -210,6 +214,44 @@ local function child_body_buf(c, cctx)
     return ToolView.restore_markdown(output, is_error, opts)
   end
   return ToolView.restore(output, opts)
+end
+
+-- Two entries asking one tool for one set of parameters are that call sent
+-- twice, so the batch refuses them instead of doing the work twice.
+local function same_params(a, b)
+  if type(a) ~= "table" or type(b) ~= "table" then
+    return a == b
+  end
+  local mine, theirs = 0, 0
+  for k, v in pairs(a) do
+    mine = mine + 1
+    if not same_params(v, b[k]) then
+      return false
+    end
+  end
+  for _ in pairs(b) do
+    theirs = theirs + 1
+  end
+  return mine == theirs
+end
+
+-- Every repeat, so one error names them all and the model can fix the whole
+-- batch in one go instead of one round trip per duplicate.
+local function duplicate_calls(children)
+  local found = {}
+  for i, c in ipairs(children) do
+    for j = 1, i - 1 do
+      local earlier = children[j]
+      if earlier.tool == c.tool and same_params(earlier.params, c.params) then
+        found[#found + 1] = string.format(DUPLICATE_ITEM_FMT, c.tool, i, j)
+        break
+      end
+    end
+  end
+  if #found == 0 then
+    return nil
+  end
+  return DUPLICATE_HEAD .. table.concat(found, DUPLICATE_SEP)
 end
 
 -- Parsing plus per-entry policy: entries past MAX_BATCH_SIZE and nested
@@ -801,6 +843,10 @@ local function handler(input, ctx)
   end
   if #children == 0 then
     return { llm_output = EMPTY_ERROR, is_error = true }
+  end
+  local duplicates = duplicate_calls(children)
+  if duplicates then
+    return { llm_output = duplicates, is_error = true }
   end
 
   local batch = Batch.new(children, child_ctx(ctx))

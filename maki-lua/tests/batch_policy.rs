@@ -34,6 +34,9 @@ const MAX_BATCH_SIZE: usize = 25;
 const ERROR_PREFIX: &str = "[ERROR] ";
 const EMPTY_ERROR: &str = "provide at least one tool call";
 const NESTED_ERROR: &str = "cannot nest batch inside batch";
+const DUPLICATE_ERROR: &str = "duplicate tool call: ok (call 2 repeats call 1)";
+const EVERY_DUPLICATE_ERROR: &str =
+    "duplicate tool call: ok (call 3 repeats call 1), boom (call 4 repeats call 2)";
 const DISCARDED_ERROR: &str = "maximum of 25 tools per batch";
 const CANCELLED_ERROR: &str = "cancelled";
 const SUMMARY_ALL_OK_FMT: &str = "All {} tools executed successfully.";
@@ -550,6 +553,33 @@ fn invalid_input_errors_without_dispatch(tool_calls: Value, expected_err: &str) 
     let (reg, _host) = load_batch_host();
     let err = run_batch(&reg, tool_calls).unwrap_err();
     assert!(err.contains(expected_err), "got: {err}");
+    assert!(
+        recorded_calls(&reg).is_empty(),
+        "nothing must be dispatched"
+    );
+}
+
+/// Two entries asking one tool for one set of parameters are that call sent
+/// twice, so the batch refuses the whole thing before dispatching anything.
+/// Every repeat is named, so one round trip fixes the batch.
+#[test_case::test_case(json!([
+    { "tool": OK_TOOL, "parameters": { "tag": "a" } },
+    { "tool": OK_TOOL, "parameters": { "tag": "a" } },
+]), DUPLICATE_ERROR ; "same_tool_same_parameters")]
+#[test_case::test_case(json!([
+    { "tool": OK_TOOL, "tag": "a" },
+    { "tool": OK_TOOL, "parameters": { "tag": "a" } },
+]), DUPLICATE_ERROR ; "flat_and_nested_shapes_of_one_call")]
+#[test_case::test_case(json!([
+    { "tool": OK_TOOL, "parameters": { "tag": "a" } },
+    { "tool": BOOM_TOOL, "parameters": {} },
+    { "tool": OK_TOOL, "parameters": { "tag": "a" } },
+    { "tool": BOOM_TOOL, "parameters": {} },
+]), EVERY_DUPLICATE_ERROR ; "every_repeat_named")]
+fn duplicate_calls_rejected_without_dispatch(tool_calls: Value, expected_err: &str) {
+    let (reg, _host) = load_batch_host();
+    let err = run_batch(&reg, tool_calls).unwrap_err();
+    assert_eq!(err, expected_err);
     assert!(
         recorded_calls(&reg).is_empty(),
         "nothing must be dispatched"
@@ -1392,8 +1422,8 @@ fn run_live_batch(child_src: &str, tool: &str) -> Vec<BufferSnapshot> {
         &host,
         &reg,
         json!([
-            { "tool": tool, "parameters": {} },
-            { "tool": tool, "parameters": {} },
+            { "tool": tool, "parameters": { "n": 1 } },
+            { "tool": tool, "parameters": { "n": 2 } },
         ]),
     );
     snapshots
