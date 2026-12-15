@@ -5,6 +5,7 @@ local shorten_path = require("maki.shorten_path")
 local HIGHLIGHT_CONTEXT_LINES = 200000
 
 local DESCRIPTION = [[Read a file.
+- NEVER read the same file if you did not change it.
 - Supports absolute, relative, and ~/ paths.
 - Call in parallel when reading multiple files.]]
 
@@ -205,7 +206,7 @@ end
 maki.api.register_prompt_hint({
   slot = "tool_usage",
   content = [[
-- To read a file or part of a file, use the **read** tool, not bash with sed, cat, head or tail.]],
+- To read a file or part of a file, use the **read** tool, not bash with sed, cat, head, tail or anything similar.]],
 })
 
 maki.api.register_tool({
