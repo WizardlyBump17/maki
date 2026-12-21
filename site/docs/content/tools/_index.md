@@ -41,6 +41,7 @@ List directory contents. Returns entry names sorted alphabetically, directories 
 ### `read` {#read}
 
 Read a file.
+- NEVER read the same file if you did not change it.
 - Supports absolute, relative, and ~/ paths.
 - Call in parallel when reading multiple files.
 
@@ -288,7 +289,7 @@ Fetch a URL and return its contents.
 
 ### `websearch` {#websearch}
 
-Search the web for real-time information using Exa AI.
+Search the web for real-time information using SearXNG.
 
 **Permission:** `net`
 
@@ -296,3 +297,4 @@ Search the web for real-time information using Exa AI.
 |-----------|------|----------|---------|-------------|
 | `num_results` | integer | no | 8 | Number of results to return |
 | `query` | string | yes |  | Search query |
+| `time_range` | string | no |  | Only results from the past day, week, month, or year |

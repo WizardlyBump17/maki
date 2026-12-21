@@ -79,7 +79,6 @@ const OTHER_PERMISSION_KEYED_TOOL: &str = "write";
 const PLAIN_TOOL: &str = "plain_helper";
 const FILE_WRITE_TOOLS_DRIFT: &str = "fs_write tool declarations drifted from FILE_WRITE_TOOLS, update the const or the \
      register_tool declaration";
-const KAGI_KEY_ENV: &str = "KAGI_API_KEY";
 const MEMORY_RULES_DROPPED: &str = "memory pre-approved tools nobody had registered yet, so it must load after the plugins owning them";
 
 /// Lua tools cannot publish `ToolLive::Usage` (only the subagent relay does), so
@@ -4427,62 +4426,31 @@ fn builtin_opts_flow_from_setup_plugins() {
     assert!(!limit.desc.is_empty(), "declared desc surfaces");
 }
 
-fn websearch_config(provider: &str) -> PluginsConfig {
+fn websearch_config() -> PluginsConfig {
     PluginsConfig {
         enabled: true,
         names: vec!["websearch".to_owned()],
         packages: Vec::new(),
-        opts: HashMap::from([(
-            "websearch".to_owned(),
-            json_obj(serde_json::json!({ "provider": provider })),
-        )]),
+        opts: HashMap::new(),
     }
 }
 
-/// The backend the plugin talks to is invisible from Rust, so we read it off
-/// the one thing it leaks: the description the model gets.
-#[test_case::test_case("exa", "Exa AI" ; "default_backend")]
-#[test_case::test_case("youcom", "You.com" ; "opt_in_backend")]
-#[test_case::test_case("kagi", "Kagi" ; "keyed_backend")]
-#[test_case::test_case("searxng", "SearXNG" ; "self_hosted_backend")]
-fn websearch_provider_option_selects_the_backend(provider: &str, expected: &str) {
-    let (reg, _host) = builtins_host_with(&websearch_config(provider));
+#[test]
+fn websearch_uses_searxng() {
+    let (reg, _host) = builtins_host_with(&websearch_config());
     let description = tool_description(&reg, &maki_config::AgentConfig::default(), "websearch");
-    assert!(description.contains(expected), "got: {description}");
-}
-
-/// Kagi has no keyless tier, so the missing key is named before anything goes
-/// out.
-#[test]
-fn websearch_kagi_without_key_names_the_env_var() {
-    unsafe { std::env::remove_var(KAGI_KEY_ENV) };
-    let (reg, _host) = builtins_host_with(&websearch_config("kagi"));
-    let err = exec_tool(&reg, "websearch", json!({ "query": "rust" }))
-        .expect_err("a keyless kagi search must fail");
-    assert!(err.contains(KAGI_KEY_ENV), "got: {err}");
+    assert!(description.contains("SearXNG"), "got: {description}");
 }
 
 #[test]
-fn websearch_unknown_provider_fails_the_load() {
-    let reg = fresh_registry();
-    let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let err = host
-        .load_builtins(&websearch_config("altavista"))
-        .expect_err("unknown provider should fail");
-    assert!(err.to_string().contains("unknown provider"), "got: {err}");
-}
-
-/// time_range is a GET-backend-only parameter: the MCP backends drop unknown
-/// arguments silently, so advertising it there would only spend prompt tokens.
-#[test]
-fn websearch_time_range_is_searxng_only() {
-    let (reg, _host) = builtins_host_with(&websearch_config("searxng"));
+fn websearch_advertises_time_range() {
+    let (reg, _host) = builtins_host_with(&websearch_config());
     let entry = reg.get("websearch").expect("websearch registered");
     assert!(
         entry.tool.schema()["properties"]
             .get("time_range")
             .is_some(),
-        "searxng must advertise time_range"
+        "websearch must advertise time_range"
     );
     let err = match entry
         .tool
@@ -4492,15 +4460,6 @@ fn websearch_time_range_is_searxng_only() {
         Err(err) => err,
     };
     assert!(err.to_string().contains("time_range"), "got: {err}");
-
-    let (reg, _host) = builtins_host_with(&websearch_config("exa"));
-    let entry = reg.get("websearch").expect("websearch registered");
-    assert!(
-        entry.tool.schema()["properties"]
-            .get("time_range")
-            .is_none(),
-        "exa must not advertise time_range"
-    );
 }
 
 #[test_case::test_case(
