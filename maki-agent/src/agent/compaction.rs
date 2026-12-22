@@ -847,6 +847,7 @@ mod tests {
     struct MockProvider {
         responses: Mutex<Vec<Result<StreamResponse, AgentError>>>,
         requests: Mutex<Vec<Vec<Message>>>,
+        tools: Mutex<Vec<Value>>,
         sessions: Mutex<Vec<Option<String>>>,
     }
 
@@ -855,6 +856,7 @@ mod tests {
             Self {
                 responses: Mutex::new(responses),
                 requests: Mutex::new(Vec::new()),
+                tools: Mutex::new(Vec::new()),
                 sessions: Mutex::new(Vec::new()),
             }
         }
@@ -866,13 +868,14 @@ mod tests {
             _: &'a Model,
             messages: &'a [Message],
             _: &'a str,
-            _: &'a Value,
+            tools: &'a Value,
             _: &'a UnboundedSender<ProviderEvent>,
             _: RequestOptions,
             session_id: Option<&'a SessionRef>,
         ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
             Box::pin(async move {
                 self.requests.lock().unwrap().push(messages.to_vec());
+                self.tools.lock().unwrap().push(tools.clone());
                 self.sessions
                     .lock()
                     .unwrap()
@@ -1022,6 +1025,29 @@ mod tests {
             history.request_prefix().is_some(),
             "a standalone compaction leaves the session a frame, or `/btw` and the gauge have no prompt to read"
         );
+    }
+
+    /// The summariser must never be offered tools: it writes the summary as
+    /// plain text, not by dispatching calls.
+    #[tokio::test]
+    async fn compaction_sends_no_tools() {
+        let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
+        let mut history = History::new(vec![Message::user("go".into())]);
+
+        summarize(
+            &provider,
+            &mut history,
+            &mut ContextGauge::default(),
+            &AgentConfig::default(),
+            None,
+            &CancelToken::none(),
+        )
+        .await
+        .unwrap();
+
+        let tools = provider.tools.lock().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0], serde_json::json!([]));
     }
 
     const SUMMARISED_PROMPT: u32 = 150_000;
