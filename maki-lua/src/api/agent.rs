@@ -1336,11 +1336,14 @@ async fn session(
             task_id: Some(Arc::from(cancellation.ui_id.as_str())),
             mailbox: Some(cancellation.mailbox.clone()),
             timeouts: agent_ctx.timeouts,
-            // Shared with the parent, not fresh: a lock that a subagent does
-            // not take is no lock at all once two of them edit one file, and a
-            // subagent starting with an empty read history would overwrite
-            // whatever its parent read without ever being told it was stale.
-            file_access: Arc::clone(&agent_ctx.file_access),
+            // Stale-edit history and locks are shared with the parent: a
+            // lock a subagent does not take is no lock at all once two of
+            // them edit one file, and a subagent starting with an empty read
+            // history would overwrite whatever its parent read without ever
+            // being told it was stale. Full reads are not shared: the
+            // child's history is empty, so the parent's reads must not make
+            // the child's first read of a file refused.
+            file_access: agent_ctx.file_access.sharing_seen(),
             prompt_slots: Arc::clone(&agent_ctx.prompt_slots),
             subagent_cancels: Arc::new(CancelMap::new()),
             ledger: RunLedger::child(&agent_ctx.ledger),

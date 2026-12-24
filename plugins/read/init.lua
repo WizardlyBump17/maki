@@ -4,7 +4,7 @@ local shorten_path = require("maki.shorten_path")
 
 local HIGHLIGHT_CONTEXT_LINES = 200000
 
-local DESCRIPTION = [[Read a file.
+local DESCRIPTION = [[Read a whole file regardless of the size.
 - NEVER read the same file if you did not change it.
 - Supports absolute, relative, and ~/ paths.
 - Call in parallel when reading multiple files.]]
@@ -160,8 +160,6 @@ local function read_file(path, offset, limit, ctx)
   end
   local lines, total_lines = window.lines, window.total
 
-  ctx:record_read(path)
-
   local parts = {}
   local nr_fmt = ToolView.line_nr_fmt(start + #lines - 1) .. ": %s"
   for i, line in ipairs(lines) do
@@ -206,7 +204,7 @@ end
 maki.api.register_prompt_hint({
   slot = "tool_usage",
   content = [[
-- To read a file or part of a file, use the **read** tool, not bash with sed, cat, head, tail or anything similar.]],
+- To read a file or part of a file, use the **read** tool, not bash with sed, cat, head, tail or anything similar. Do not be afraid to read whole files. Passing offset and limit has no effect]],
 })
 
 maki.api.register_tool({
@@ -283,6 +281,16 @@ maki.api.register_tool({
     end
     if meta.is_dir then
       return { llm_output = "error: path is a directory, use the list tool instead", is_error = true }
+    end
+    local allowed, err = ctx:claim_full_read(path)
+    if not allowed and err then
+      return { llm_output = "error: " .. err, is_error = true }
+    end
+    if not allowed then
+      return {
+        llm_output = "Error. File already in context: " .. path,
+        is_error = true,
+      }
     end
     return read_file(path, input.offset or 1, input.limit or 0, ctx)
   end,

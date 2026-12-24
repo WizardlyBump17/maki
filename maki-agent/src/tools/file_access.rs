@@ -46,7 +46,14 @@ type FileLocks = Mutex<HashMap<FileKey, Weak<AsyncMutex<()>>>>;
 /// with agents working next to this one, see [`FileAccess::sharing_locks`].
 #[derive(Default)]
 pub struct FileAccess {
-    seen: Mutex<HashMap<FileKey, Seen>>,
+    /// Every glimpse of a file, by grep, write or full read. Only guards
+    /// edits against a file that moved under the agent.
+    seen: Arc<Mutex<HashMap<FileKey, Seen>>>,
+    /// Only files this agent read in full with the read tool, in its own
+    /// context. The read tool refuses a repeat while one of these is
+    /// unchanged; a grep hit or a write must not count, since neither put
+    /// the file's lines in front of the model.
+    reads: Mutex<HashMap<FileKey, Seen>>,
     locks: Arc<FileLocks>,
 }
 
@@ -81,10 +88,10 @@ impl Seen {
     }
 
     fn still_holds(&self, path: &Path, current_mtime: SystemTime) -> bool {
-        self.mtime == current_mtime
-            || self
-                .digest
-                .is_some_and(|digest| content_digest(path) == Some(digest))
+        match self.digest {
+            Some(digest) => content_digest(path) == Some(digest),
+            None => self.mtime == current_mtime,
+        }
     }
 }
 
@@ -100,7 +107,21 @@ impl FileAccess {
     /// edits of one file still take turns.
     pub fn sharing_locks(&self) -> Arc<Self> {
         Arc::new(Self {
-            seen: Mutex::default(),
+            seen: Arc::new(Mutex::default()),
+            reads: Mutex::default(),
+            locks: Arc::clone(&self.locks),
+        })
+    }
+
+    /// For a subagent running under this agent. The stale-edit history and
+    /// the locks are shared, so an edit of a file the parent read is still
+    /// told when it moved. The full-read history is fresh, though: the child
+    /// starts with an empty context, so a file the parent read is not one
+    /// the child has seen, and must not be refused to it.
+    pub fn sharing_seen(&self) -> Arc<Self> {
+        Arc::new(Self {
+            seen: Arc::clone(&self.seen),
+            reads: Mutex::default(),
             locks: Arc::clone(&self.locks),
         })
     }
@@ -144,16 +165,62 @@ impl FileAccess {
         })
     }
 
-    pub fn record_read(&self, key: &FileKey) {
-        match Seen::now(key.as_path()) {
-            Some(seen) => {
-                self.seen.lock().unwrap().insert(key.clone(), seen);
-            }
-            None => warn!(
+    fn track_now(key: &FileKey) -> Option<Seen> {
+        Seen::now(key.as_path()).or_else(|| {
+            warn!(
                 path = %key.as_path().display(),
                 "record_read: could not get mtime, file will not be tracked"
-            ),
+            );
+            None
+        })
+    }
+
+    pub fn record_read(&self, key: &FileKey) {
+        if let Some(seen) = Self::track_now(key) {
+            self.seen.lock().unwrap().insert(key.clone(), seen);
         }
+    }
+
+    /// A successful mutable tool just wrote this file. Its new fingerprint
+    /// goes into `seen`, so the next edit is not told the file moved under
+    /// the agent, but the entry in `reads` is dropped rather than refreshed:
+    /// the model has not seen the new content yet, and refreshing would make
+    /// the next read look like a repeat of one it never made.
+    pub fn record_mutation(&self, key: &FileKey) {
+        self.record_read(key);
+        self.reads.lock().unwrap().remove(key);
+    }
+
+    /// Claim a full read by the read tool, and record it before the file
+    /// is read. Returns false when this agent already claimed the file and
+    /// its content has not changed since: a second call in the same message
+    /// runs in parallel with the first, so checking first and recording
+    /// after the read would let both through. The fingerprint is taken
+    /// under the same lock that decides, so a claim that lands while this
+    /// one hashes the file still blocks this one when the file is
+    /// unchanged, and a claim whose fingerprint differs is a change in
+    /// between, which is allowed. A file only grepped, written or read by
+    /// another agent is not in `reads`, so its first read here is never
+    /// refused. A vanished file claims nothing and answers true, so the
+    /// read attempt itself reports the failure.
+    pub fn claim_full_read(&self, key: &FileKey) -> bool {
+        if let Some(recorded) = self.reads.lock().unwrap().get(key).cloned()
+            && let Some(current) = get_mtime(key.as_path())
+            && recorded.still_holds(key.as_path(), current)
+        {
+            return false;
+        }
+        let Some(seen) = Seen::now(key.as_path()) else {
+            return true;
+        };
+        let mut reads = self.reads.lock().unwrap();
+        if reads.get(key) == Some(&seen) {
+            return false;
+        }
+        reads.insert(key.clone(), seen.clone());
+        drop(reads);
+        self.seen.lock().unwrap().insert(key.clone(), seen);
+        true
     }
 
     pub fn check_before_edit(&self, key: &FileKey) -> Result<(), String> {
@@ -245,6 +312,149 @@ mod tests {
                 false
             }
         }
+    }
+
+    #[test_case(|_, _, _| {} => true ; "never_read")]
+    #[test_case(|access, key, _| access.record_read(key) => true ; "only_grepped_or_written")]
+    #[test_case(|access, key, _| assert!(access.claim_full_read(&key)) => false ; "read_and_unchanged")]
+    #[test_case(|access, key, path| {
+        assert!(access.claim_full_read(&key));
+        foreign_edit(path);
+    } => true ; "changed_after_the_read")]
+    #[test_case(|access, key, path| {
+        assert!(access.claim_full_read(&key));
+        future_mtime(path);
+    } => false ; "rewritten_with_the_same_content")]
+    #[test_case(|access, key, path| {
+        assert!(access.claim_full_read(&key));
+        File::create(path).unwrap().set_len(DIGEST_MAX_BYTES + 1).unwrap();
+        assert!(access.claim_full_read(&key));
+        future_mtime(path);
+    } => true ; "too_big_to_compare_falls_back_to_mtime")]
+    #[test_case(|access, key, path| {
+        assert!(access.claim_full_read(&key));
+        foreign_edit(path);
+        assert!(access.claim_full_read(&key));
+    } => false ; "changed_then_read_again")]
+    #[test_case(|access, key, path| {
+        assert!(access.claim_full_read(&key));
+        fs::remove_file(path).unwrap();
+    } => true ; "deleted_after_the_read")]
+    fn claim_full_read_allows_only_a_first_or_changed_read(
+        meanwhile: fn(&FileAccess, &FileKey, &Path),
+    ) -> bool {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join(FILE);
+        fs::write(&path, CONTENT).unwrap();
+        let key = FileKey::new(&path);
+
+        let access = FileAccess::default();
+        meanwhile(&access, &key, &path);
+        access.claim_full_read(&key)
+    }
+
+    /// Calls in one message run in parallel, so the claim must let exactly
+    /// one of them through while the file is unchanged.
+    #[test]
+    fn concurrent_claims_of_one_unchanged_file_let_one_through() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join(FILE);
+        fs::write(&path, CONTENT).unwrap();
+        let key = FileKey::new(&path);
+        let access = FileAccess::default();
+        let barrier = std::sync::Barrier::new(4);
+
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        access.claim_full_read(&key)
+                    })
+                })
+                .collect();
+            let allowed: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            assert_eq!(allowed.iter().filter(|&&ok| ok).count(), 1, "{allowed:?}");
+        });
+    }
+
+    #[test]
+    fn a_mutation_refreshes_the_seen_fingerprint_and_forgets_the_read() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join(FILE);
+        fs::write(&path, CONTENT).unwrap();
+        let key = FileKey::new(&path);
+        let access = FileAccess::default();
+
+        assert!(access.claim_full_read(&key));
+        foreign_edit(&path);
+        // What the dispatcher does after a successful mutable tool.
+        access.record_mutation(&key);
+
+        assert!(access.check_before_edit(&key).is_ok());
+        assert!(
+            access.claim_full_read(&key),
+            "the model has not seen the new content yet"
+        );
+        assert!(!access.claim_full_read(&key));
+    }
+
+    #[test]
+    fn a_write_with_the_same_mtime_still_counts_as_a_change() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join(FILE);
+        fs::write(&path, CONTENT).unwrap();
+        let key = FileKey::new(&path);
+        let access = FileAccess::default();
+
+        assert!(access.claim_full_read(&key));
+        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, format!("{CONTENT}changed")).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+
+        assert!(access.claim_full_read(&key));
+    }
+
+    #[test]
+    fn subagent_shares_stale_history_but_not_full_reads() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join(FILE);
+        fs::write(&path, CONTENT).unwrap();
+        let key = FileKey::new(&path);
+        let parent = FileAccess::default();
+        let child = parent.sharing_seen();
+
+        assert!(parent.claim_full_read(&key));
+        foreign_edit(&path);
+        assert!(child.check_before_edit(&key).is_err());
+        assert!(
+            child.claim_full_read(&key),
+            "the parent's read is not in the child's context"
+        );
+        assert!(
+            parent.claim_full_read(&key),
+            "the file moved since the parent's claim"
+        );
+        assert!(!child.claim_full_read(&key));
+    }
+
+    #[test]
+    fn sharing_locks_keeps_the_read_history_apart_too() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join(FILE);
+        fs::write(&path, CONTENT).unwrap();
+        let key = FileKey::new(&path);
+        let parent = FileAccess::default();
+        let other = parent.sharing_locks();
+
+        assert!(parent.claim_full_read(&key));
+        assert!(other.claim_full_read(&key));
+        assert!(other.check_before_edit(&key).is_ok());
     }
 
     #[tokio::test]

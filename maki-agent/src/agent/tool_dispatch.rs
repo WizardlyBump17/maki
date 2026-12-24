@@ -969,11 +969,14 @@ async fn run_native_tool(
     // Only on success: a failed or half-finished write must leave the changed
     // mtime visible, so the next edit is correctly told the file moved. A
     // receipt is half-finished: the moved work may still write.
+    // A successful write also drops the file from `reads`: the model has not
+    // seen the new content, so a read that follows it in the same message
+    // must claim the file again instead of being refused as a repeat.
     if result.output.is_ok()
         && result.moved.is_none()
         && let Some(key) = &mutated
     {
-        ctx.file_access.record_read(key);
+        ctx.file_access.record_mutation(key);
     }
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -1341,6 +1344,25 @@ async fn execute_mcp_tool(
     )
 }
 
+/// The one file a call names, when it names one: the path a mutable tool
+/// writes, or a `path` input any other tool reads. Calls on the same file
+/// run in the order the model issued them, so a read after an edit in one
+/// message sees the edit instead of racing it; calls on different files
+/// stay parallel.
+fn call_file_key(ctx: &ToolContext, name: &str, input: &Value) -> Option<FileKey> {
+    let canonical = super::streaming::canonical_tool_name(name);
+    if let Some(entry) = ctx.registry.get(canonical)
+        && let Some(invocation) = entry.try_parse(input)
+        && let Some(path) = invocation.mutable_path()
+    {
+        return Some(FileKey::new(path));
+    }
+    input
+        .get("path")
+        .and_then(Value::as_str)
+        .map(|path| FileKey::new(Path::new(path)))
+}
+
 /// Deduplicates doom-loop repeats, then runs remaining calls in parallel.
 /// `true` when one of them moved to the background.
 pub(super) async fn process_tool_calls(
@@ -1400,8 +1422,10 @@ pub(super) async fn process_tool_calls(
     }
 
     let mut ids = Vec::with_capacity(runnable.len());
-    let mut calls = Vec::with_capacity(runnable.len());
-    for (id, name, input) in runnable {
+    let mut calls: Vec<Option<AbortOnDropHandle<ToolDoneEvent>>> =
+        Vec::with_capacity(runnable.len());
+    let mut last_on_file: HashMap<FileKey, usize> = HashMap::new();
+    for (index, (id, name, input)) in runnable.into_iter().enumerate() {
         let event_tx_clone = ctx.event_tx.clone();
         let scope = Arc::new(CallScope::new(id.clone(), &ctx.cancel));
         let tool_ctx = ToolContext {
@@ -1412,18 +1436,32 @@ pub(super) async fn process_tool_calls(
             ..ctx.clone()
         };
         let guard = CallGuard::new(scope);
+        let file_key = call_file_key(ctx, &name, &input);
+        // The previous call on this file, taken out so this one waits for
+        // it instead of joining it: a read issued after an edit must run
+        // after the edit has written and updated the file state.
+        let predecessor = file_key.as_ref().and_then(|key| {
+            let previous = last_on_file.get(key).copied()?;
+            calls.get_mut(previous)?.take()
+        });
         ids.push(id.clone());
         // Abort on drop, so a run that ends mid-turn takes its calls with it.
-        calls.push(AbortOnDropHandle::new(tokio::spawn(async move {
+        calls.push(Some(AbortOnDropHandle::new(tokio::spawn(async move {
             let _guard = guard;
+            if let Some(previous) = predecessor {
+                let _ = previous.await;
+            }
             let done = run(id, &name, &input, &tool_ctx, CallOrigin::Model).await;
             event_tx_clone.try_send(AgentEvent::ToolDone(Box::new(done.clone())));
             done
-        })));
+        }))));
+        if let Some(key) = file_key {
+            last_on_file.insert(key, index);
+        }
     }
 
     // In the order the model issued the calls, whatever order they finished in.
-    let results: Vec<ToolDoneEvent> = join_all(calls)
+    let results: Vec<ToolDoneEvent> = join_all(calls.into_iter().flatten())
         .await
         .into_iter()
         .zip(ids)
@@ -3712,6 +3750,83 @@ mod tests {
         }
         assert!(!Arc::ptr_eq(&views[0].scope, &views[1].scope));
         assert!(!run.is_cancelled(), "a call ending must not end the run");
+    }
+
+    fn path_turn(ids: &[(&str, &str)]) -> StreamResponse {
+        StreamResponse {
+            message: Message {
+                role: Role::Assistant,
+                content: ids
+                    .iter()
+                    .map(|(id, path)| {
+                        ContentBlock::tool_use(
+                            *id,
+                            PROBE_TOOL,
+                            json!({ "id": id, "path": path }),
+                        )
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    const SLOW_ID: &str = "slow";
+    const FAST_ID: &str = "fast";
+    const SAME_PATH: &str = "/repo/same.rs";
+    const OTHER_PATH: &str = "/repo/other.rs";
+    const SLOW_RUN: Duration = Duration::from_millis(50);
+
+    /// Records each call when it finishes, so a slow first call that a later
+    /// call overtakes shows up out of order.
+    async fn run_path_turn(ids: &[(&str, &str)]) -> Vec<String> {
+        let (tx, _rx) = unbounded_channel::<Envelope>();
+        let event_tx = EventSender::new(tx, 0);
+        let mut ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), None);
+        let finished = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&finished);
+        ctx.local_tools = Arc::new(HashMap::from([(
+            PROBE_TOOL.to_owned(),
+            local_tool(ToolAudience::all(), move |input, _ctx| {
+                let record = Arc::clone(&record);
+                Box::pin(async move {
+                    if input["id"].as_str() == Some(SLOW_ID) {
+                        sleep(SLOW_RUN).await;
+                    }
+                    record.lock().unwrap().push(input["id"].as_str().unwrap().to_owned());
+                    Ok(String::new())
+                })
+            }),
+        )]));
+
+        process_tool_calls(
+            path_turn(ids),
+            &mut RecentCalls::new(),
+            &mut History::new(Vec::new()),
+            &event_tx,
+            &ctx,
+        )
+        .await
+        .unwrap();
+        std::mem::take(&mut *finished.lock().unwrap())
+    }
+
+    #[tokio::test]
+    async fn calls_on_one_file_finish_in_the_order_the_model_issued_them() {
+        let finished = run_path_turn(&[
+            (SLOW_ID, SAME_PATH),
+            (FAST_ID, SAME_PATH),
+            ("third", SAME_PATH),
+        ])
+        .await;
+        assert_eq!(finished, [SLOW_ID, FAST_ID, "third"]);
+    }
+
+    #[tokio::test]
+    async fn calls_on_different_files_still_run_in_parallel() {
+        let finished = run_path_turn(&[(SLOW_ID, SAME_PATH), (FAST_ID, OTHER_PATH)]).await;
+        assert_eq!(finished, [FAST_ID, SLOW_ID]);
     }
 
     /// Results keep the model's call order whatever order the calls finish

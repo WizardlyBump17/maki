@@ -611,6 +611,27 @@ impl UserData for LuaCtx {
             Ok((Some(true), None))
         });
 
+        // Claim a full read, recording the file before it is read. True
+        // when the read may proceed: the file was not read in full by this
+        // agent, or it changed since. A second call for the same file in
+        // the same message runs in parallel with the first, so claiming
+        // after the read would let both through; the claim itself is what
+        // blocks the duplicate. Only full reads block a repeat, so only the
+        // read tool calls this; grep and writes keep `record_read`, which
+        // guards edits without blocking the first full read.
+        methods.add_async_method("claim_full_read", |_, this, path: String| async move {
+            let Some(agent) = this.agent() else {
+                return Ok(this.cap_err_pair("claim_full_read"));
+            };
+            let file_access = Arc::clone(&agent.file_access);
+            let allowed = spawn_blocking(move || {
+                file_access.claim_full_read(&FileKey::new(Path::new(&path)))
+            })
+            .await
+            .map_err(mlua::Error::external)?;
+            Ok((Some(allowed), None))
+        });
+
         // A plugin that changes the disk itself has no tool call to hang a
         // prompt on, so this says yes only where the write tool would run
         // without asking anyone.
